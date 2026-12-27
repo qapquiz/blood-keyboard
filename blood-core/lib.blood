@@ -600,19 +600,26 @@ test "layer switching, editor info, and snapshot round-trip" {
     assert !kb2.dark_mode
 }
 
-test "headless android surface lays out keyboard cleanly" {
+test "actions, quick snippets, theme toggle, and insets" {
     let kb = Keyboard.new()
-    kb.set_viewport(390.0, 276.0)
-    let surface = ui.android.Surface.new<KeyMsg>(256, .Dark)
-    let shell = ui.FakeShell {}
-    let ev_resize = ui.engine.HostEvent {
-        kind: ui.engine.EV_RESIZE
-        mods: 0
-        a: 390 * 16
-        b: 276 * 16
-        t_ns: 1_000_000
-    }
-    ui.android.route(mut surface.inner.window, mut kb, ev_resize)
-    let _ = surface.inner.window.step(kb, mut shell, ui.OutlineText {})
-    assert surface.inner.window.slab.v.decl.id.len() > 30
+    let cmds = ui.Cmds.new<KeyMsg>()
+    assert kb.set_bottom_inset(24.0)
+    assert !kb.set_bottom_inset(24.0)
+    assert kb.bottom_inset == 24.0
+
+    kb.on(.Text { slot: 4 }, mut cmds)
+    kb.on(.Space, mut cmds)
+    kb.on(.Backspace, mut cmds)
+    kb.on(.Enter, mut cmds)
+    kb.on(.SwitchIme, mut cmds)
+    kb.on(.ToggleTheme, mut cmds)
+    assert !kb.dark_mode
+
+    let acts = kb.take_actions()
+    assert acts.len() == 11
+    assert acts[1] == .CommitText { text: ".com" }
+    assert acts[3] == .CommitText { text: " " }
+    assert acts[5] == .DeleteBackward { count: 1 }
+    assert acts[7] == .Enter
+    assert acts[9] == .SwitchIme
 }

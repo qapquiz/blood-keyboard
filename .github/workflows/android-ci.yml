@@ -1,0 +1,114 @@
+name: Android CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
+  ANDROID_COMPILE_SDK: "36"
+  ANDROID_BUILD_TOOLS: "36.0.0"
+  ANDROID_NDK_VERSION: "27.1.12297006"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and store
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('blood-core/package.lock') }}
+          restore-keys: |
+            blood-${{ env.BLOOD_VERSION }}-ndk-${{ env.ANDROID_NDK_VERSION }}-
+            blood-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$HOME/.local/blood"
+          if [[ ! -x "$dir/blood" || ! -s "$dir/std-store/sysroot.k2" ]]; then
+            rm -rf "$dir"
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            curl -fsSL "$base/$archive" -o "$tmp/$archive"
+            curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+            (cd "$tmp" && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+            mkdir -p "$dir"
+            tar -xzf "$tmp/$archive" -C "$dir"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+          clang --version
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle 9.9.4
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.9.4"
+
+      - name: Setup Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          yes | "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          ndk_dir="$ANDROID_SDK_ROOT/ndk/${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_SDK_ROOT" > android/local.properties
+
+      - name: Check, lint, and test Blood core
+        working-directory: blood-core
+        run: |
+          blood check
+          blood lint
+          blood test --engine vm
+
+      - name: Build Android arm64 Blood cdylib
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          (cd blood-core && blood build --emit cdylib --target android-arm64 -o ../android/app/src/main/jniLibs/arm64-v8a/libblood_keyboard.so)
+          nm_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$nm_bin" -D --defined-only android/app/src/main/jniLibs/arm64-v8a/libblood_keyboard.so | grep -E 'JNI_OnLoad|blood_android_(open|close|event|snapshot)'
+
+      - name: Build Android debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-keyboard-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
