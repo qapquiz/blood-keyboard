@@ -78,9 +78,11 @@ pub fn android_event(
             session.surface.inner.window.invalidate()
         }
     } else if kind == ui.android.EV_EDGES {
-        if ui.android.Edges.decode(text) is .Some(edges) {
-            if session.kb.set_bottom_inset(edges.navigation.bottom) {
-                session.surface.inner.window.invalidate()
+        if !session.kb.has_host_inset {
+            if ui.android.Edges.decode(text) is .Some(edges) {
+                if session.kb.set_bottom_inset(edges.navigation.bottom) {
+                    session.surface.inner.window.invalidate()
+                }
             }
         }
     } else if kind == ui.android.EV_TEXT_SCALE || kind == ui.android.EV_IME || kind == ui.android.EV_PINCH {

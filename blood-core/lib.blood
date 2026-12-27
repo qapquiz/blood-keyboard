@@ -8,6 +8,10 @@ pub const EV_CODE_EDITOR_INFO: i32 = 1
 /// Payload: `[dark_mode: u8]` (0 = light, 1 = dark).
 pub const EV_CODE_THEME: i32 = 2
 
+/// External event code carrying authoritative bottom navigation/IME-bar clearance.
+/// Payload: 4-byte little-endian `u32` in 1/16 dp.
+pub const EV_CODE_INSETS: i32 = 3
+
 @derive(Copy, Eq, Show)
 pub enum Layer {
     Alpha
@@ -133,6 +137,7 @@ pub struct Keyboard {
     pub viewport_w: f32 = 360.0
     pub viewport_h: f32 = 276.0
     pub bottom_inset: f32 = 0.0
+    pub has_host_inset: bool = false
     pub dirty: bool = false
     pub outbox: Vec<ImeAction> = []
 }
@@ -192,6 +197,11 @@ pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
             k.dirty = true
             return true
         }
+    }
+    if code == EV_CODE_INSETS && data.len() >= 4 {
+        k.has_host_inset = true
+        let bottom_dp = std.bytes.load_u32_le(data, 0).to_f32() / 16.0
+        return k.set_bottom_inset(bottom_dp)
     }
     false
 }
@@ -353,6 +363,7 @@ impl ui.App<KeyMsg> for Keyboard {
             radius: 7.0
             font: ui.Font.aligned(20.0, ui.FACE_REGULAR, .Center)
             text_align: .Some(.Center)
+            text_trim: .Cap
         })
         let mod_style = v.style(ui.Style {
             bg: .Some(p.mod_bg)
@@ -363,9 +374,21 @@ impl ui.App<KeyMsg> for Keyboard {
             radius: 7.0
             font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center)
             text_align: .Some(.Center)
+            text_trim: .Cap
+        })
+        let icon_mod_style = v.style(ui.Style {
+            bg: .Some(p.mod_bg)
+            pressed_bg: .Some(p.mod_pressed)
+            color: .Some(p.mod_fg)
+            border_w: 1.0
+            border: .Some(p.key_border)
+            radius: 7.0
+            font: ui.Font.aligned(18.0, ui.FACE_MEDIUM, .Center)
+            text_align: .Some(.Center)
+            text_trim: .Cap
         })
         let shift_style = match k.shift {
-            .Off => mod_style
+            .Off => icon_mod_style
             .Once => v.style(ui.Style {
                 bg: .Some(p.shift_once_bg)
                 pressed_bg: .Some(p.accent_pressed)
@@ -373,16 +396,18 @@ impl ui.App<KeyMsg> for Keyboard {
                 border_w: 1.0
                 border: .Some(p.accent_bg)
                 radius: 7.0
-                font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center)
+                font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center)
                 text_align: .Some(.Center)
+                text_trim: .Cap
             })
             .Locked => v.style(ui.Style {
                 bg: .Some(p.accent_bg)
                 pressed_bg: .Some(p.accent_pressed)
                 color: .Some(p.accent_fg)
                 radius: 7.0
-                font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center)
+                font: ui.Font.aligned(18.0, ui.FACE_BOLD, .Center)
                 text_align: .Some(.Center)
+                text_trim: .Cap
             })
         }
         let accent_style = v.style(ui.Style {
@@ -392,6 +417,7 @@ impl ui.App<KeyMsg> for Keyboard {
             radius: 8.0
             font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center)
             text_align: .Some(.Center)
+            text_trim: .Cap
         })
         let space_style = v.style(ui.Style {
             bg: .Some(p.key_bg)
@@ -402,6 +428,7 @@ impl ui.App<KeyMsg> for Keyboard {
             radius: 7.0
             font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
             text_align: .Some(.Center)
+            text_trim: .Cap
         })
         let chip_style = v.style(ui.Style {
             bg: .Some(p.chip_bg)
@@ -410,6 +437,7 @@ impl ui.App<KeyMsg> for Keyboard {
             radius: 14.0
             font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
             text_align: .Some(.Center)
+            text_trim: .Cap
         })
 
         let upper = k.layer == .Alpha && k.shift != .Off
@@ -453,7 +481,7 @@ impl ui.App<KeyMsg> for Keyboard {
                         for i in 0..row3.len() {
                             draw_char_key(mut v, "a3:$i", row3[i], upper, .Fill, .Fill, key_style)
                         }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
                     }
                 }
                 .Symbols => {
@@ -467,7 +495,7 @@ impl ui.App<KeyMsg> for Keyboard {
                         for i in 0..row3.len() {
                             draw_char_key(mut v, "s3:$i", row3[i], false, .Fill, .Fill, key_style)
                         }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
                     }
                 }
                 .Symbols2 => {
@@ -481,7 +509,7 @@ impl ui.App<KeyMsg> for Keyboard {
                         for i in 0..row3.len() {
                             draw_char_key(mut v, "e3:$i", row3[i], false, .Fill, .Fill, key_style)
                         }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
                     }
                 }
             }
@@ -603,9 +631,12 @@ test "layer switching, editor info, and snapshot round-trip" {
 test "actions, quick snippets, theme toggle, and insets" {
     let kb = Keyboard.new()
     let cmds = ui.Cmds.new<KeyMsg>()
-    assert kb.set_bottom_inset(24.0)
-    assert !kb.set_bottom_inset(24.0)
-    assert kb.bottom_inset == 24.0
+    // 48.0 dp in 1/16 dp = 768 = 0x0300 little-endian
+    let inset_bytes: [u8; 4] = [0x00, 0x03, 0x00, 0x00]
+    assert kb.apply_external(EV_CODE_INSETS, inset_bytes)
+    assert kb.has_host_inset
+    assert kb.bottom_inset == 48.0
+    assert !kb.set_bottom_inset(48.0)
 
     kb.on(.Text { slot: 4 }, mut cmds)
     kb.on(.Space, mut cmds)

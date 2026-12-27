@@ -10,21 +10,28 @@ import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import org.bloodlang.ui.BloodView;
 
 public final class BloodKeyboardService extends InputMethodService implements KeyboardBridge.Host {
     private static final float BASE_KEYBOARD_HEIGHT_DP = 276f;
+    private static final float IME_NAV_BAR_MIN_DP = 48f;
     private static final int EV_CODE_EDITOR_INFO = 1;
     private static final int EV_CODE_THEME = 2;
+    private static final int EV_CODE_INSETS = 3;
 
     private FrameLayout container;
     private BloodView bloodView;
     private int baseHeightPx;
+    private int systemNavBarHeightPx;
     private int currentNavBottomPx;
 
     @Override
@@ -36,16 +43,15 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     @Override
     public View onCreateInputView() {
         KeyboardBridge.setHost(this);
-        baseHeightPx = Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP,
-                BASE_KEYBOARD_HEIGHT_DP,
-                getResources().getDisplayMetrics()));
-        currentNavBottomPx = 0;
+        baseHeightPx = dpToPx(BASE_KEYBOARD_HEIGHT_DP);
+        systemNavBarHeightPx = resolveSystemNavBarHeightPx();
+        // Reserve IME nav bar clearance immediately until live insets refine it.
+        currentNavBottomPx = systemNavBarHeightPx;
 
         container = new FrameLayout(this);
         container.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                baseHeightPx));
+                baseHeightPx + currentNavBottomPx));
 
         bloodView = new BloodView(this, BloodView.Blending.SRGB);
         bloodView.setHapticFeedbackEnabled(true);
@@ -53,19 +59,29 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        container.setOnApplyWindowInsetsListener((v, insets) -> {
-            int navBottom = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                navBottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+        bloodView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                applySystemBarAppearance(isNightMode(getResources().getConfiguration()));
+                sendBottomInset(currentNavBottomPx);
+                sendEditorInfo(getCurrentInputEditorInfo());
             }
-            if (navBottom != currentNavBottomPx) {
-                currentNavBottomPx = navBottom;
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {}
+        });
+
+        container.setOnApplyWindowInsetsListener((v, insets) -> {
+            int effectiveBottom = computeEffectiveBottomInsetPx(insets);
+            if (effectiveBottom != currentNavBottomPx) {
+                currentNavBottomPx = effectiveBottom;
                 ViewGroup.LayoutParams lp = container.getLayoutParams();
                 if (lp != null) {
-                    lp.height = baseHeightPx + navBottom;
+                    lp.height = baseHeightPx + effectiveBottom;
                     container.setLayoutParams(lp);
                 }
             }
+            sendBottomInset(currentNavBottomPx);
             return bloodView.onApplyWindowInsets(insets);
         });
 
@@ -76,15 +92,18 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
         KeyboardBridge.setHost(this);
+        applySystemBarAppearance(isNightMode(getResources().getConfiguration()));
+        sendBottomInset(currentNavBottomPx);
         sendEditorInfo(info);
     }
 
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        boolean dark = isNightMode(newConfig);
+        applySystemBarAppearance(dark);
         if (bloodView != null) {
-            byte dark = isNightMode(newConfig) ? (byte) 1 : (byte) 0;
-            bloodView.postEvent(EV_CODE_THEME, new byte[] { dark });
+            bloodView.postEvent(EV_CODE_THEME, new byte[] { dark ? (byte) 1 : (byte) 0 });
         }
     }
 
@@ -94,6 +113,58 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         bloodView = null;
         container = null;
         super.onDestroy();
+    }
+
+    private int dpToPx(float dp) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, getResources().getDisplayMetrics()));
+    }
+
+    private int resolveSystemNavBarHeightPx() {
+        int resId = getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+        int fromRes = resId > 0 ? getResources().getDimensionPixelSize(resId) : 0;
+        return Math.max(fromRes, dpToPx(IME_NAV_BAR_MIN_DP));
+    }
+
+    private int computeEffectiveBottomInsetPx(WindowInsets insets) {
+        if (insets == null) return systemNavBarHeightPx;
+        if (Build.VERSION.SDK_INT >= 30) {
+            int nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+            int mandatory = insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom;
+            int tappable = insets.getInsets(WindowInsets.Type.tappableElement()).bottom;
+            int reported = Math.max(nav, Math.max(mandatory, tappable));
+            // On gesture nav, navigationBars().bottom only reports the thin pill (~16-24dp),
+            // while SystemUI still draws the 48dp IME dismiss/globe bar above it.
+            return reported > 0 ? Math.max(reported, systemNavBarHeightPx) : 0;
+        }
+        @SuppressWarnings("deprecation")
+        int legacy = insets.getSystemWindowInsetBottom();
+        return legacy > 0 ? Math.max(legacy, systemNavBarHeightPx) : 0;
+    }
+
+    private void sendBottomInset(int bottomPx) {
+        if (bloodView == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        if (!(density > 0f)) return;
+        int fixed16 = Math.max(0, Math.round(16f * bottomPx / density));
+        byte[] payload = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(fixed16).array();
+        bloodView.postEvent(EV_CODE_INSETS, payload);
+    }
+
+    private void applySystemBarAppearance(boolean dark) {
+        if (getWindow() == null) return;
+        Window window = getWindow().getWindow();
+        if (window == null) return;
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.setNavigationBarContrastEnforced(false);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                int mask = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(dark ? 0 : mask, mask);
+            }
+        }
     }
 
     private void sendEditorInfo(EditorInfo info) {
