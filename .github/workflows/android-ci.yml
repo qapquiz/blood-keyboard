@@ -63,7 +63,7 @@ jobs:
           clang --version
 
       - name: Setup Java 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -91,6 +91,7 @@ jobs:
       - name: Check, lint, and test Blood core
         working-directory: blood-core
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test --engine vm
