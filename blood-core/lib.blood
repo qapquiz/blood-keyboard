@@ -1,0 +1,618 @@
+namespace blood_keyboard
+
+/// External event code sent from Android `BloodKeyboardService` via `BloodView.postEvent`.
+/// Payload: `[ime_action: u8, auto_cap: u8, dark_mode: u8]` (dark_mode: 0 = light, 1 = dark, 2 = keep).
+pub const EV_CODE_EDITOR_INFO: i32 = 1
+
+/// External event code sent when the host changes system light/dark theme.
+/// Payload: `[dark_mode: u8]` (0 = light, 1 = dark).
+pub const EV_CODE_THEME: i32 = 2
+
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Alpha
+    Symbols
+    Symbols2
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShiftState {
+    Off
+    Once
+    Locked
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActionKind {
+    Enter
+    Go
+    Search
+    Send
+    Next
+    Done
+}
+
+pub fn ActionKind.from_u8(code: u8) -> ActionKind {
+    match code {
+        1 => .Go
+        2 => .Search
+        3 => .Send
+        4 => .Next
+        5 => .Done
+        _ => .Enter
+    }
+}
+
+pub fn ActionKind.label(a: ActionKind) -> str {
+    match a {
+        .Enter => "↵"
+        .Go => "Go"
+        .Search => "Search"
+        .Send => "Send"
+        .Next => "Next"
+        .Done => "Done"
+    }
+}
+
+/// Outbound keyboard actions drained by the Android JNI host after each routed event.
+@derive(Eq, Show)
+pub enum ImeAction {
+    CommitText { text: str }
+    DeleteBackward { count: i32 }
+    Enter
+    SwitchIme
+    Haptic
+}
+
+@derive(Copy, Eq)
+pub enum KeyMsg {
+    Char { ch: u32 }
+    Text { slot: u8 }
+    Shift
+    Backspace
+    Space
+    Enter
+    SetLayer { layer: Layer }
+    SwitchIme
+    ToggleTheme
+}
+
+/// Quick-bar text snippets indexed by `KeyMsg.Text.slot`.
+priv fn quick_snippet(slot: u8) -> str {
+    match slot {
+        0 => "-"
+        1 => "_"
+        2 => "/"
+        3 => "@"
+        4 => ".com"
+        _ => ""
+    }
+}
+
+priv fn push_char(mut s: str, ch: u32) {
+    if ch > 0x10FFFFu32 || (ch >= 0xD800u32 && ch <= 0xDFFFu32) {
+        s.push("?")
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    if ch < 0x80u32 {
+        b.push_byte(ch.to_u8())
+    } else if ch < 0x800u32 {
+        b.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else if ch < 0x10000u32 {
+        b.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    } else {
+        b.push_byte((0xF0u32 | (ch >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 12u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
+        b.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
+    }
+    let piece = b.to_str() catch { std.Malformed { .. } => "?" }
+    s.push(piece)
+}
+
+priv fn char_to_str(ch: u32) -> str {
+    let s = ""
+    push_char(mut s, ch)
+    s
+}
+
+priv fn ascii_upper(ch: u32) -> u32 {
+    if ch >= 'a' && ch <= 'z' { ch - 32u32 } else { ch }
+}
+
+/// Core pure-Blood keyboard model implementing `ui.App<KeyMsg>`.
+pub struct Keyboard {
+    pub layer: Layer = .Alpha
+    pub shift: ShiftState = .Off
+    pub action: ActionKind = .Enter
+    pub dark_mode: bool = true
+    pub viewport_w: f32 = 360.0
+    pub viewport_h: f32 = 276.0
+    pub bottom_inset: f32 = 0.0
+    pub dirty: bool = false
+    pub outbox: Vec<ImeAction> = []
+}
+
+pub fn Keyboard.new() -> Keyboard {
+    Keyboard {}
+}
+
+pub fn Keyboard.take_actions(mut k: Keyboard) -> Vec<ImeAction> {
+    std.mem.take(mut k.outbox)
+}
+
+pub fn Keyboard.set_viewport(mut k: Keyboard, w: f32, h: f32) {
+    if std.f32.is_finite(w) && w > 0.0 { k.viewport_w = w }
+    if std.f32.is_finite(h) && h > 0.0 { k.viewport_h = h }
+}
+
+pub fn Keyboard.set_bottom_inset(mut k: Keyboard, bottom: f32) -> bool {
+    let clean = if std.f32.is_finite(bottom) && bottom > 0.0 { bottom } else { 0.0 }
+    if k.bottom_inset == clean { return false }
+    k.bottom_inset = clean
+    true
+}
+
+pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
+    if code == EV_CODE_EDITOR_INFO {
+        let changed = false
+        if data.len() >= 1 {
+            let next_action = ActionKind.from_u8(data[0])
+            if next_action != k.action {
+                k.action = next_action
+                changed = true
+            }
+        }
+        if data.len() >= 2 {
+            let want_shift: ShiftState = if data[1] != 0 { .Once } else { .Off }
+            if k.layer == .Alpha && k.shift != .Locked && k.shift != want_shift {
+                k.shift = want_shift
+                changed = true
+            }
+        }
+        if data.len() >= 3 {
+            if data[2] == 0 && k.dark_mode {
+                k.dark_mode = false
+                changed = true
+            } else if data[2] == 1 && !k.dark_mode {
+                k.dark_mode = true
+                changed = true
+            }
+        }
+        return changed
+    }
+    if code == EV_CODE_THEME && data.len() >= 1 {
+        let next_dark = data[0] != 0
+        if next_dark != k.dark_mode {
+            k.dark_mode = next_dark
+            k.dirty = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn Keyboard.encode_snapshot(k: Keyboard) -> [u8; 3] {
+    let layer_byte: u8 = match k.layer {
+        .Alpha => 0
+        .Symbols => 1
+        .Symbols2 => 2
+    }
+    let shift_byte: u8 = match k.shift {
+        .Off => 0
+        .Once => 1
+        .Locked => 2
+    }
+    let theme_byte: u8 = if k.dark_mode { 1 } else { 0 }
+    [theme_byte, layer_byte, shift_byte]
+}
+
+pub fn Keyboard.apply_snapshot(mut k: Keyboard, data: [u8]) {
+    if data.len() < 3 { return }
+    k.dark_mode = data[0] != 0
+    k.layer = match data[1] {
+        1 => .Symbols
+        2 => .Symbols2
+        _ => .Alpha
+    }
+    k.shift = match data[2] {
+        1 => .Once
+        2 => .Locked
+        _ => .Off
+    }
+}
+
+priv struct Palette {
+    priv surface: ui.Color
+    priv key_bg: ui.Color
+    priv key_pressed: ui.Color
+    priv key_fg: ui.Color
+    priv mod_bg: ui.Color
+    priv mod_pressed: ui.Color
+    priv mod_fg: ui.Color
+    priv shift_once_bg: ui.Color
+    priv accent_bg: ui.Color
+    priv accent_pressed: ui.Color
+    priv accent_fg: ui.Color
+    priv chip_bg: ui.Color
+    priv chip_pressed: ui.Color
+    priv chip_fg: ui.Color
+    priv key_border: ui.Color
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            surface: ui.Color.from_rgb(0x13151Au32, 1.0)
+            key_bg: ui.Color.from_rgb(0x282C35u32, 1.0)
+            key_pressed: ui.Color.from_rgb(0x3E4554u32, 1.0)
+            key_fg: ui.Color.from_rgb(0xF3F5F9u32, 1.0)
+            mod_bg: ui.Color.from_rgb(0x1E2129u32, 1.0)
+            mod_pressed: ui.Color.from_rgb(0x323746u32, 1.0)
+            mod_fg: ui.Color.from_rgb(0xCBD2E0u32, 1.0)
+            shift_once_bg: ui.Color.from_rgb(0x3B82F6u32, 0.35)
+            accent_bg: ui.Color.from_rgb(0x3B82F6u32, 1.0)
+            accent_pressed: ui.Color.from_rgb(0x2563EBu32, 1.0)
+            accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            chip_bg: ui.Color.from_rgb(0x1C1F27u32, 1.0)
+            chip_pressed: ui.Color.from_rgb(0x2E3442u32, 1.0)
+            chip_fg: ui.Color.from_rgb(0xB4BECEu32, 1.0)
+            key_border: ui.Color.from_rgb(0xFFFFFFu32, 0.06)
+        }
+    } else {
+        Palette {
+            surface: ui.Color.from_rgb(0xE5E8EFu32, 1.0)
+            key_bg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            key_pressed: ui.Color.from_rgb(0xD8DFECu32, 1.0)
+            key_fg: ui.Color.from_rgb(0x161922u32, 1.0)
+            mod_bg: ui.Color.from_rgb(0xCDD4E2u32, 1.0)
+            mod_pressed: ui.Color.from_rgb(0xB8C2D6u32, 1.0)
+            mod_fg: ui.Color.from_rgb(0x1E2430u32, 1.0)
+            shift_once_bg: ui.Color.from_rgb(0x2563EBu32, 0.22)
+            accent_bg: ui.Color.from_rgb(0x2563EBu32, 1.0)
+            accent_pressed: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            chip_bg: ui.Color.from_rgb(0xD8DDE8u32, 1.0)
+            chip_pressed: ui.Color.from_rgb(0xC3CCDCu32, 1.0)
+            chip_fg: ui.Color.from_rgb(0x2E3545u32, 1.0)
+            key_border: ui.Color.from_rgb(0x000000u32, 0.07)
+        }
+    }
+}
+
+priv fn draw_char_key(
+    mut v: ui.View<KeyMsg>,
+    key_id: str,
+    ch: u32,
+    upper: bool,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    style: ui.StyleId,
+) {
+    let out_ch = if upper { ascii_upper(ch) } else { ch }
+    let label = char_to_str(out_ch)
+    v.button_box(key_id, label, w, h, style, .Char { ch: out_ch })
+}
+
+priv fn draw_char_row(
+    mut v: ui.View<KeyMsg>,
+    row_id: str,
+    chars: [u32],
+    upper: bool,
+    side_pad: f32,
+    key_h: f32,
+    gap: f32,
+    style: ui.StyleId,
+) {
+    v.row(
+        row_id,
+        ui.Box {
+            w: .Fill
+            h: .Fixed(key_h)
+            gap: gap
+            pad: ui.Insets { left: side_pad, top: 0.0, right: side_pad, bottom: 0.0, specified: true }
+        },
+    ) { mut v =>
+        for i in 0..chars.len() {
+            let id = "$row_id:$i"
+            draw_char_key(mut v, id, chars[i], upper, .Fill, .Fill, style)
+        }
+    }
+}
+
+impl ui.App<KeyMsg> for Keyboard {
+    fn draw(k: Keyboard, mut v: ui.View<KeyMsg>) {
+        let p = palette(k.dark_mode)
+        let pad_x: f32 = 6.0
+        let gap_x: f32 = 5.0
+        let gap_y: f32 = 7.0
+        let usable_w = std.num.max<f32>(k.viewport_w - pad_x * 2.0, 240.0)
+        let unit_w = (usable_w - gap_x * 9.0) / 10.0
+        let half_unit = unit_w * 0.5
+        let mod_w = unit_w * 1.45
+        let wide_mod_w = unit_w * 1.55
+        let enter_w = unit_w * 1.85
+
+        let toolbar_h: f32 = 34.0
+        let pad_top: f32 = 6.0
+        let pad_bottom: f32 = 8.0 + k.bottom_inset
+        let avail_keys_h = k.viewport_h - pad_top - pad_bottom - toolbar_h - gap_y * 4.0
+        let key_h = std.num.clamp<f32>(avail_keys_h / 4.0, 40.0, 56.0)
+
+        let root_style = v.style(ui.Style { bg: .Some(p.surface) })
+        let key_style = v.style(ui.Style {
+            bg: .Some(p.key_bg)
+            pressed_bg: .Some(p.key_pressed)
+            color: .Some(p.key_fg)
+            border_w: 1.0
+            border: .Some(p.key_border)
+            radius: 7.0
+            font: ui.Font.aligned(20.0, ui.FACE_REGULAR, .Center)
+            text_align: .Some(.Center)
+        })
+        let mod_style = v.style(ui.Style {
+            bg: .Some(p.mod_bg)
+            pressed_bg: .Some(p.mod_pressed)
+            color: .Some(p.mod_fg)
+            border_w: 1.0
+            border: .Some(p.key_border)
+            radius: 7.0
+            font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center)
+            text_align: .Some(.Center)
+        })
+        let shift_style = match k.shift {
+            .Off => mod_style
+            .Once => v.style(ui.Style {
+                bg: .Some(p.shift_once_bg)
+                pressed_bg: .Some(p.accent_pressed)
+                color: .Some(p.key_fg)
+                border_w: 1.0
+                border: .Some(p.accent_bg)
+                radius: 7.0
+                font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center)
+                text_align: .Some(.Center)
+            })
+            .Locked => v.style(ui.Style {
+                bg: .Some(p.accent_bg)
+                pressed_bg: .Some(p.accent_pressed)
+                color: .Some(p.accent_fg)
+                radius: 7.0
+                font: ui.Font.aligned(17.0, ui.FACE_BOLD, .Center)
+                text_align: .Some(.Center)
+            })
+        }
+        let accent_style = v.style(ui.Style {
+            bg: .Some(p.accent_bg)
+            pressed_bg: .Some(p.accent_pressed)
+            color: .Some(p.accent_fg)
+            radius: 8.0
+            font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center)
+            text_align: .Some(.Center)
+        })
+        let space_style = v.style(ui.Style {
+            bg: .Some(p.key_bg)
+            pressed_bg: .Some(p.key_pressed)
+            color: .Some(p.chip_fg)
+            border_w: 1.0
+            border: .Some(p.key_border)
+            radius: 7.0
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center)
+            text_align: .Some(.Center)
+        })
+        let chip_style = v.style(ui.Style {
+            bg: .Some(p.chip_bg)
+            pressed_bg: .Some(p.chip_pressed)
+            color: .Some(p.chip_fg)
+            radius: 14.0
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            text_align: .Some(.Center)
+        })
+
+        let upper = k.layer == .Alpha && k.shift != .Off
+        let shift_label = match k.shift {
+            .Locked => "⇪"
+            _ => "⇧"
+        }
+        let theme_label = if k.dark_mode { "Light" } else { "Dark" }
+
+        v.col(
+            "kb_root",
+            ui.Box {
+                w: .Fill
+                h: .Fill
+                gap: gap_y
+                style: root_style
+                pad: ui.Insets { left: pad_x, top: pad_top, right: pad_x, bottom: pad_bottom, specified: true }
+            },
+        ) { mut v =>
+            // Top utility bar: IME switch + quick symbols + theme toggle
+            v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(toolbar_h), gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("tb_ime", "IME", .Fixed(50.0), .Fixed(28.0), chip_style, .SwitchIme)
+                v.button_box("tb_0", "-", .Fill, .Fixed(28.0), chip_style, .Text { slot: 0 })
+                v.button_box("tb_1", "_", .Fill, .Fixed(28.0), chip_style, .Text { slot: 1 })
+                v.button_box("tb_2", "/", .Fill, .Fixed(28.0), chip_style, .Text { slot: 2 })
+                v.button_box("tb_3", "@", .Fill, .Fixed(28.0), chip_style, .Text { slot: 3 })
+                v.button_box("tb_4", ".com", .Fixed(54.0), .Fixed(28.0), chip_style, .Text { slot: 4 })
+                v.button_box("tb_theme", theme_label, .Fixed(54.0), .Fixed(28.0), chip_style, .ToggleTheme)
+            }
+
+            // Rows 1..3 depend on active layer
+            match k.layer {
+                .Alpha => {
+                    let row1: [u32; 10] = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p']
+                    let row2: [u32; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l']
+                    let row3: [u32; 7] = ['z', 'x', 'c', 'v', 'b', 'n', 'm']
+                    draw_char_row(mut v, "a1", row1, upper, 0.0, key_h, gap_x, key_style)
+                    draw_char_row(mut v, "a2", row2, upper, half_unit, key_h, gap_x, key_style)
+                    v.row("a3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
+                        v.button_box("shift", shift_label, .Fixed(mod_w), .Fill, shift_style, .Shift)
+                        for i in 0..row3.len() {
+                            draw_char_key(mut v, "a3:$i", row3[i], upper, .Fill, .Fill, key_style)
+                        }
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                    }
+                }
+                .Symbols => {
+                    let row1: [u32; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']
+                    let row2: [u32; 10] = ['@', '#', '$', '_', '&', '-', '+', '(', ')', '/']
+                    let row3: [u32; 7] = ['*', '"', '\'', ':', ';', '!', '?']
+                    draw_char_row(mut v, "s1", row1, false, 0.0, key_h, gap_x, key_style)
+                    draw_char_row(mut v, "s2", row2, false, 0.0, key_h, gap_x, key_style)
+                    v.row("s3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
+                        v.button_box("to_s2", "=\\<", .Fixed(mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols2 })
+                        for i in 0..row3.len() {
+                            draw_char_key(mut v, "s3:$i", row3[i], false, .Fill, .Fill, key_style)
+                        }
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                    }
+                }
+                .Symbols2 => {
+                    let row1: [u32; 10] = ['~', '`', '|', 0x2022u32, 0x221Au32, 0x03C0u32, 0x00F7u32, 0x00D7u32, 0x00A7u32, 0x0394u32]
+                    let row2: [u32; 10] = [0x00A3u32, 0x00A2u32, 0x20ACu32, 0x00A5u32, '^', 0x00B0u32, '=', '{', '}', '\\']
+                    let row3: [u32; 7] = ['%', 0x00A9u32, 0x00AEu32, 0x2122u32, 0x2713u32, '[', ']']
+                    draw_char_row(mut v, "e1", row1, false, 0.0, key_h, gap_x, key_style)
+                    draw_char_row(mut v, "e2", row2, false, 0.0, key_h, gap_x, key_style)
+                    v.row("e3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
+                        v.button_box("to_s1", "?123", .Fixed(mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
+                        for i in 0..row3.len() {
+                            draw_char_key(mut v, "e3:$i", row3[i], false, .Fill, .Fill, key_style)
+                        }
+                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, mod_style, .Backspace)
+                    }
+                }
+            }
+
+            // Row 4: Layer toggle, comma/lt, Spacebar, period/gt, Action/Enter
+            v.row("r4", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
+                if k.layer == .Alpha {
+                    v.button_box("layer", "?123", .Fixed(wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
+                    draw_char_key(mut v, "comma", ',', false, .Fixed(unit_w), .Fill, mod_style)
+                } else {
+                    v.button_box("layer", "ABC", .Fixed(wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Alpha })
+                    let left_punct: u32 = if k.layer == .Symbols2 { '<' } else { ',' }
+                    draw_char_key(mut v, "comma", left_punct, false, .Fixed(unit_w), .Fill, mod_style)
+                }
+                v.button_box("space", "Blood Keyboard", .Fill, .Fill, space_style, .Space)
+                let right_punct: u32 = if k.layer == .Symbols2 { '>' } else { '.' }
+                draw_char_key(mut v, "dot", right_punct, false, .Fixed(unit_w), .Fill, mod_style)
+                v.button_box("enter", k.action.label(), .Fixed(enter_w), .Fill, accent_style, .Enter)
+            }
+        }
+    }
+
+    fn on(mut k: Keyboard, msg: KeyMsg, mut _cmds: ui.Cmds<KeyMsg>) {
+        k.outbox.push(.Haptic)
+        match msg {
+            .Char { ch } => {
+                k.outbox.push(.CommitText { text: char_to_str(ch) })
+                if k.layer == .Alpha && k.shift == .Once {
+                    k.shift = .Off
+                    k.dirty = true
+                }
+            }
+            .Text { slot } => {
+                let s = quick_snippet(slot)
+                if !s.is_empty() {
+                    k.outbox.push(.CommitText { text: s })
+                }
+            }
+            .Shift => {
+                k.shift = match k.shift {
+                    .Off => .Once
+                    .Once => .Locked
+                    .Locked => .Off
+                }
+                k.dirty = true
+            }
+            .Backspace => {
+                k.outbox.push(.DeleteBackward { count: 1 })
+            }
+            .Space => {
+                k.outbox.push(.CommitText { text: " " })
+            }
+            .Enter => {
+                k.outbox.push(.Enter)
+            }
+            .SetLayer { layer } => {
+                k.layer = layer
+                if layer != .Alpha {
+                    k.shift = .Off
+                }
+                k.dirty = true
+            }
+            .SwitchIme => {
+                k.outbox.push(.SwitchIme)
+            }
+            .ToggleTheme => {
+                k.dark_mode = !k.dark_mode
+                k.dirty = true
+            }
+        }
+    }
+}
+
+test "typing with shift auto-unshifts and caps lock stays active" {
+    let kb = Keyboard.new()
+    let cmds = ui.Cmds.new<KeyMsg>()
+    kb.on(.Shift, mut cmds)
+    assert kb.shift == .Once
+    let _ = kb.take_actions()
+
+    kb.on(.Char { ch: 'H' }, mut cmds)
+    assert kb.shift == .Off
+    let acts = kb.take_actions()
+    assert acts.len() == 2
+    assert acts[0] == .Haptic
+    assert acts[1] == .CommitText { text: "H" }
+
+    // Double shift engages Caps Lock
+    kb.on(.Shift, mut cmds)
+    kb.on(.Shift, mut cmds)
+    assert kb.shift == .Locked
+    let _ = kb.take_actions()
+
+    kb.on(.Char { ch: 'I' }, mut cmds)
+    assert kb.shift == .Locked
+    let acts2 = kb.take_actions()
+    assert acts2[1] == .CommitText { text: "I" }
+}
+
+test "layer switching, editor info, and snapshot round-trip" {
+    let kb = Keyboard.new()
+    let cmds = ui.Cmds.new<KeyMsg>()
+    kb.on(.SetLayer { layer: .Symbols }, mut cmds)
+    assert kb.layer == .Symbols
+
+    let info: [u8; 3] = [2, 1, 0] // Search, auto_cap, light mode
+    assert kb.apply_external(EV_CODE_EDITOR_INFO, info)
+    assert kb.action == .Search
+    assert kb.action.label() == "Search"
+    assert !kb.dark_mode
+
+    let snap = kb.encode_snapshot()
+    let kb2 = Keyboard.new()
+    kb2.apply_snapshot(snap)
+    assert kb2.layer == .Symbols
+    assert !kb2.dark_mode
+}
+
+test "headless android surface lays out keyboard cleanly" {
+    let kb = Keyboard.new()
+    kb.set_viewport(390.0, 276.0)
+    let surface = ui.android.Surface.new<KeyMsg>(256, .Dark)
+    let shell = ui.FakeShell {}
+    let ev_resize = ui.engine.HostEvent {
+        kind: ui.engine.EV_RESIZE
+        mods: 0
+        a: 390 * 16
+        b: 276 * 16
+        t_ns: 1_000_000
+    }
+    ui.android.route(mut surface.inner.window, mut kb, ev_resize)
+    let _ = surface.inner.window.step(kb, mut shell, ui.OutlineText {})
+    assert surface.inner.window.slab.v.decl.id.len() > 30
+}

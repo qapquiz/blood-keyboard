@@ -1,0 +1,2 @@
+-keep class org.bloodlang.ui.BloodView { native <methods>; }
+-keep class com.bloodkeyboard.KeyboardBridge { public static <methods>; }

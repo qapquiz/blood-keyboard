@@ -1,0 +1,130 @@
+namespace blood_keyboard
+
+extern service AndroidBridge {
+    fn jni_init(vm: u64) -> i32 = "blood_keyboard_jni_init"
+    fn commit_text(bytes: [u8]) = "blood_ime_commit_text"
+    fn delete_backward(count: i32) = "blood_ime_delete_backward"
+    fn enter() = "blood_ime_enter"
+    fn switch_ime() = "blood_ime_switch_ime"
+    fn haptic() = "blood_ime_haptic"
+}
+
+priv struct Session {
+    priv surface: ui.android.Surface<KeyMsg>
+    priv kb: Keyboard
+}
+
+priv fn flush_actions(mut kb: Keyboard) needs { AndroidBridge } {
+    let actions = kb.take_actions()
+    for i in 0..actions.len() {
+        match actions[i] {
+            .CommitText { text } => {
+                let bytes = std.bytes.of_str(text)
+                AndroidBridge.commit_text(bytes.view_of())
+            }
+            .DeleteBackward { count } => AndroidBridge.delete_backward(count)
+            .Enter => AndroidBridge.enter()
+            .SwitchIme => AndroidBridge.switch_ime()
+            .Haptic => AndroidBridge.haptic()
+        }
+    }
+}
+
+@export("JNI_OnLoad")
+pub fn jni_on_load(vm: u64, reserved: u64) -> i32 needs { AndroidBridge } {
+    let _ = reserved
+    AndroidBridge.jni_init(vm)
+}
+
+@export("blood_android_open")
+pub fn android_open(snapshot: [u8]) -> u64 {
+    let kb = Keyboard.new()
+    kb.apply_snapshot(snapshot)
+    let theme: ui.tokens.Theme = if kb.dark_mode { .Dark } else { .Light }
+    let surface = ui.android.Surface.new<KeyMsg>(256, theme)
+    let session = Session { surface: move surface, kb: move kb }
+    match std.hot.try_box_new(move session) {
+        .Ok(h) => h
+        .Err(_s) => 0
+    }
+}
+
+@export("blood_android_close")
+pub fn android_close(handle: u64) -> bool {
+    std.hot.try_box_drop<Session>(handle)
+}
+
+@export("blood_android_event")
+pub fn android_event(
+    handle: u64,
+    kind: u32,
+    mods: u32,
+    a: i32,
+    b: i32,
+    now_ns: u64,
+    reduce_motion: bool,
+    text: [u8],
+) -> u32 needs { ui.WindowHost, AndroidBridge } {
+    let key = std.hot.box_key<Session>()
+    let .Claimed(pair) = std.hot.try_box_lease(handle, key) else { return 0 }
+    let (lease, session) = pair
+    let req: u32 = 0
+
+    let pref: ui.MotionPref = if reduce_motion { .Instant } else { .Full }
+    session.surface.inner.window.prefer(pref)
+
+    if kind == ui.android.EV_EXTERNAL {
+        if session.kb.apply_external(a, text) {
+            session.surface.inner.window.invalidate()
+        }
+    } else if kind == ui.android.EV_EDGES {
+        if ui.android.Edges.decode(text) is .Some(edges) {
+            if session.kb.set_bottom_inset(edges.navigation.bottom) {
+                session.surface.inner.window.invalidate()
+            }
+        }
+    } else if kind == ui.android.EV_TEXT_SCALE || kind == ui.android.EV_IME || kind == ui.android.EV_PINCH {
+        // Ignored by the IME surface itself.
+    } else {
+        if kind == ui.engine.EV_RESIZE {
+            session.kb.set_viewport(a.to_f32() / 16.0, b.to_f32() / 16.0)
+        }
+        let ev = ui.engine.HostEvent {
+            kind: kind
+            mods: mods
+            a: a
+            b: b
+            t_ns: now_ns
+        }
+        ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+        flush_actions(mut session.kb)
+
+        if kind == ui.engine.EV_TICK {
+            session.surface.frame(session.kb, handle)
+        }
+    }
+
+    let dirty = session.kb.dirty
+    session.kb.dirty = false
+    req = session.surface.requests(0, dirty)
+    std.hot.box_restore(move lease, move session)
+    req
+}
+
+@export("blood_android_snapshot")
+pub fn android_snapshot(handle: u64, mut out: [u8]) -> u64 {
+    let key = std.hot.box_key<Session>()
+    let .Claimed(pair) = std.hot.try_box_lease(handle, key) else { return 0 }
+    let (lease, session) = pair
+    let snap = session.kb.encode_snapshot()
+    let needed: u64 = 3
+    if out.len() >= needed {
+        out[0] = snap[0]
+        out[1] = snap[1]
+        out[2] = snap[2]
+    }
+    std.hot.box_restore(move lease, move session)
+    needed
+}
+
+pub fn main() {}

@@ -1,0 +1,25 @@
+# Blood build artifacts
+.blood/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+
+# Android / Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+
+# IDE / OS
+.idea/
+.DS_Store
+*.iml
