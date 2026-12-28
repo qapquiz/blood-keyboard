@@ -8,11 +8,13 @@ pub struct WordEntry {
     pub rank: u16
 }
 
-/// Frequency-ranked English dictionary bucketed by `(first_letter, last_letter)` (`26 * 26 = 676`).
+/// Frequency-ranked English dictionary bucketed by `(first_letter, last_letter)` (`26 * 26 = 676`)
+/// plus an `O(1)` FNV-1a hashed bigram rank table (`prev_word + ' ' + word -> rank`).
 pub struct Dictionary {
     pub blob: Vec<u8> = []
     pub buckets: Vec<Vec<WordEntry>> = []
     pub word_count: u64 = 0
+    pub bigrams: Map<u64, u16> = Map.new()
 }
 
 priv fn empty_buckets() -> Vec<Vec<WordEntry>> {
@@ -28,11 +30,83 @@ pub fn Dictionary.empty() -> Dictionary {
         blob: []
         buckets: empty_buckets()
         word_count: 0
+        bigrams: Map.new()
     }
 }
 
 priv fn is_lower_ascii(b: u8) -> bool {
     b >= 'a' && b <= 'z'
+}
+
+/// Zero-allocation FNV-1a 64-bit hash for a `(prev_word, word)` bigram pair.
+@overflow(wrap)
+pub fn bigram_hash(prev: [u8], word: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0000_0100_0000_01b3u64
+    for i in 0..prev.len() {
+        let c = prev[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        h = (h ^ lc.to_u64()) * prime
+    }
+    h = (h ^ 0x20u64) * prime
+    for i in 0..word.len() {
+        let c = word[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        h = (h ^ lc.to_u64()) * prime
+    }
+    h
+}
+
+/// Look up the frequency rank of `(prev, word)` in the bigram table (`0` = most common).
+pub fn Dictionary.bigram_rank(d: Dictionary, prev: [u8], word: [u8]) -> Option<u16> {
+    if prev.is_empty() || word.is_empty() || d.bigrams.is_empty() { return .None }
+    d.bigrams.lookup(bigram_hash(prev, word))
+}
+
+/// Parse newline-separated `"w1 w2"` bigram lines sorted by descending frequency.
+pub fn Dictionary.load_bigrams_lines(mut d: Dictionary, raw: [u8]) {
+    d.bigrams = Map.new()
+    let n = raw.len()
+    let pos: u64 = 0
+    let rank: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != '\n' && raw[pos] != '\r' {
+            pos += 1
+        }
+        let end = pos
+        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
+            pos += 1
+        }
+        if end > start {
+            let sp = for k in start..end {
+                if raw[k] == ' ' { break k }
+            } else {
+                end
+            }
+            if sp > start && sp + 1 < end {
+                let w1 = raw[start..sp]
+                let w2 = raw[(sp + 1)..end]
+                let h = bigram_hash(w1, w2)
+                if !d.bigrams.contains(h) {
+                    let clamped: u16 = if rank > 65535 { 65535u16 } else { rank.to_u16() }
+                    d.bigrams.insert(h, clamped)
+                }
+            }
+            rank += 1
+        }
+    }
+}
+
+/// Inflate a zlib-compressed bigram table (`en_bigrams.zlib`) into `d.bigrams`.
+pub fn Dictionary.load_bigrams_zlib(mut d: Dictionary, compressed: [u8]) fails { std.compress.deflate.Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: 2_000_000
+        max_blocks: 65_536
+        size_hint: 393_216
+    }
+    let raw = std.compress.deflate.inflate_zlib(compressed, opts)?
+    d.load_bigrams_lines(raw.view_of())
 }
 
 /// Parse newline-separated lowercase words sorted by descending frequency (line index = rank).
@@ -41,6 +115,7 @@ pub fn Dictionary.from_lines(raw: [u8]) -> Dictionary {
         blob: Vec.with_capacity<u8>(raw.len())
         buckets: empty_buckets()
         word_count: 0
+        bigrams: Map.new()
     }
     let n = raw.len()
     let pos: u64 = 0
@@ -107,7 +182,62 @@ pub fn Dictionary.word_str(d: Dictionary, entry: WordEntry) -> Option<str> {
     (try std.text.from_utf8_slice(slice)).ok()
 }
 
-/// Built-in core lexicon used before Android loads the 50k APK asset and in unit tests.
+/// Restore apostrophes/capitalization for common English contractions.
+/// Returns `(primary, alternate)`: unambiguous contractions replace `primary`, while
+/// real-word/contraction pairs (`its`/`it's`, `well`/`we'll`, `were`/`we're`) keep the
+/// base word as primary and offer the contraction as an alternate suggestion chip.
+pub fn restore_contraction(move word: str) -> (str, Option<str>) {
+    match word {
+        "im" => ("I'm", .None)
+        "ive" => ("I've", .None)
+        "dont" => ("don't", .None)
+        "cant" => ("can't", .None)
+        "wont" => ("won't", .None)
+        "didnt" => ("didn't", .None)
+        "doesnt" => ("doesn't", .None)
+        "isnt" => ("isn't", .None)
+        "arent" => ("aren't", .None)
+        "wasnt" => ("wasn't", .None)
+        "werent" => ("weren't", .None)
+        "havent" => ("haven't", .None)
+        "hasnt" => ("hasn't", .None)
+        "hadnt" => ("hadn't", .None)
+        "wouldnt" => ("wouldn't", .None)
+        "couldnt" => ("couldn't", .None)
+        "shouldnt" => ("shouldn't", .None)
+        "youre" => ("you're", .None)
+        "theyre" => ("they're", .None)
+        "youve" => ("you've", .None)
+        "weve" => ("we've", .None)
+        "theyve" => ("they've", .None)
+        "youll" => ("you'll", .None)
+        "theyll" => ("they'll", .None)
+        "youd" => ("you'd", .None)
+        "theyd" => ("they'd", .None)
+        "thats" => ("that's", .None)
+        "whats" => ("what's", .None)
+        "theres" => ("there's", .None)
+        "heres" => ("here's", .None)
+        "whos" => ("who's", .None)
+        "shes" => ("she's", .None)
+        "hes" => ("he's", .None)
+        "lets" => ("let's", .None)
+        "aint" => ("ain't", .None)
+        "couldve" => ("could've", .None)
+        "wouldve" => ("would've", .None)
+        "shouldve" => ("should've", .None)
+        "its" => ("its", .Some("it's"))
+        "well" => ("well", .Some("we'll"))
+        "were" => ("were", .Some("we're"))
+        "ill" => ("ill", .Some("I'll"))
+        "id" => ("id", .Some("I'd"))
+        "hell" => ("hell", .Some("he'll"))
+        "shell" => ("shell", .Some("she'll"))
+        _ => (move word, .None)
+    }
+}
+
+/// Built-in core lexicon + conversational bigrams used before APK assets load and in unit tests.
 pub fn Dictionary.fallback() -> Dictionary {
     let seed = """
 the
@@ -152,6 +282,7 @@ about
 one
 time
 good
+food
 hello
 world
 blood
@@ -178,12 +309,14 @@ working
 great
 awesome
 thanks
+thank
 please
 yes
 yeah
 okay
 cool
 nice
+live
 love
 happy
 today
@@ -193,6 +326,7 @@ morning
 home
 going
 want
+went
 need
 think
 make
@@ -262,7 +396,43 @@ write
 code
 build
 app
+tour
+its
+were
+im
+ive
+dont
+cant
+wont
+didnt
+youre
+thats
+whats
 """
     let bytes = std.bytes.of_str(seed)
-    Dictionary.from_lines(bytes.view_of())
+    let d = Dictionary.from_lines(bytes.view_of())
+    let bg_seed = """
+in the
+on the
+to the
+of the
+for you
+thank you
+how are
+are you
+i love
+i want
+i think
+i know
+good morning
+good night
+good food
+your phone
+blood keyboard
+what are
+see you
+"""
+    let bg_bytes = std.bytes.of_str(bg_seed)
+    d.load_bigrams_lines(bg_bytes.view_of())
+    d
 }

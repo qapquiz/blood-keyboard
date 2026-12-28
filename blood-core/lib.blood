@@ -15,6 +15,12 @@ pub const EV_CODE_INSETS: i32 = 3
 /// External event code carrying zlib-compressed English frequency wordlist (`en_words.zlib`).
 pub const EV_CODE_DICT: i32 = 4
 
+/// External event code carrying UTF-8 bytes of the previous completed word before the cursor.
+pub const EV_CODE_CONTEXT: i32 = 5
+
+/// External event code carrying zlib-compressed English bigram table (`en_bigrams.zlib`).
+pub const EV_CODE_BIGRAMS: i32 = 6
+
 @derive(Copy, Eq, Show)
 pub enum Layer {
     Alpha
@@ -148,6 +154,7 @@ pub struct Keyboard {
     pub outbox: Vec<ImeAction> = []
     pub swipe: SwipeState = SwipeState.new()
     pub dict: Dictionary = Dictionary.fallback()
+    pub prev_word: str = ""
     pub suggestions: Vec<str> = []
     pub active_suggestion: u8 = 0
 }
@@ -176,16 +183,31 @@ pub fn Keyboard.set_bottom_inset(mut k: Keyboard, bottom: f32) -> bool {
     true
 }
 
+priv fn normalize_context_word(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else if c >= 'a' && c <= 'z' {
+            b.push_byte(c)
+        }
+    }
+    if (try b.to_str()).ok() is .Some(s) { s } else { raw.clone() }
+}
+
 /// Finalize a swipe gesture on finger lift, decode candidates, and enqueue top-1 commit.
 pub fn Keyboard.finish_swipe(mut k: Keyboard, now_ns: u64) -> bool {
     let m = k.metrics()
     let centers = alpha_key_centers(m)
-    let cands = decode_swipe(k.dict, centers, m.unit_w, k.swipe.points.view_of(), k.shift)
+    let cands = decode_swipe(k.dict, centers, m.unit_w, k.swipe.points.view_of(), k.shift, k.prev_word)
     k.swipe.start_fade(now_ns)
     if cands.is_empty() {
         return true
     }
     let best = cands[0].clone()
+    k.prev_word = normalize_context_word(best)
     k.suggestions = move cands
     k.active_suggestion = 0
     k.outbox.push(.Haptic)
@@ -244,7 +266,23 @@ pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
     }
     if code == EV_CODE_DICT && !data.is_empty() {
         if (try Dictionary.from_zlib(data)).ok() is .Some(loaded) && loaded.word_count > 0 {
+            let existing_bigrams = std.mem.take(mut k.dict.bigrams)
             k.dict = move loaded
+            k.dict.bigrams = move existing_bigrams
+        }
+        return false
+    }
+    if code == EV_CODE_BIGRAMS && !data.is_empty() {
+        if (try k.dict.load_bigrams_zlib(data)).is_ok() {
+            return false
+        }
+        return false
+    }
+    if code == EV_CODE_CONTEXT {
+        if data.is_empty() {
+            k.prev_word = ""
+        } else if (try std.text.from_utf8_slice(data)).ok() is .Some(w) {
+            k.prev_word = normalize_context_word(w)
         }
         return false
     }
@@ -625,7 +663,9 @@ impl ui.App<KeyMsg> for Keyboard {
                 let ix = index.to_u64()
                 if ix < k.suggestions.len() {
                     k.active_suggestion = index
-                    k.outbox.push(.ReplaceSwipedWord { text: k.suggestions[ix].clone() })
+                    let chosen = k.suggestions[ix].clone()
+                    k.prev_word = normalize_context_word(chosen)
+                    k.outbox.push(.ReplaceSwipedWord { text: move chosen })
                 }
             }
             .Shift => {
@@ -646,6 +686,7 @@ impl ui.App<KeyMsg> for Keyboard {
             }
             .Enter => {
                 k.suggestions.clear()
+                k.prev_word = ""
                 k.outbox.push(.Enter)
             }
             .SetLayer { layer } => {
@@ -666,6 +707,10 @@ impl ui.App<KeyMsg> for Keyboard {
             }
         }
     }
+}
+
+priv fn center_of(centers: [Pt2; 26], ch: u8) -> Pt2 {
+    centers[(ch - 'a').to_u64()]
 }
 
 priv fn synth_swipe_path(m: LayoutMetrics, word: str, jitter_x: f32, jitter_y: f32) -> Vec<TrailPoint> {
@@ -779,7 +824,7 @@ test "swipe decoder matches clean and noisy word paths with shift" {
     for i in 0..words.len() {
         let w = words[i]
         let path = synth_swipe_path(m, w, 4.0, 3.0)
-        let cands = decode_swipe(kb.dict, centers, m.unit_w, path.view_of(), .Off)
+        let cands = decode_swipe(kb.dict, centers, m.unit_w, path.view_of(), .Off, "")
         assert !cands.is_empty()
         assert cands[0] == w
     }
@@ -793,9 +838,74 @@ test "swipe decoder matches clean and noisy word paths with shift" {
     assert kb.swipe.phase == .Fading
     assert !kb.suggestions.is_empty()
     assert kb.suggestions[0] == "Hello"
+    assert kb.prev_word == "hello"
     let acts = kb.take_actions()
     assert acts.len() == 2
     assert acts[1] == .CommitSwipedWord { text: "Hello" }
+}
+
+test "bigram context, contractions, and uneven-speed DTW swipe decoding" {
+    let kb = Keyboard.new()
+    kb.set_viewport(411.0, 324.0)
+    let _ = kb.set_bottom_inset(48.0)
+    let m = kb.metrics()
+    let centers = alpha_key_centers(m)
+
+    // 1. Ambiguous midpoint swipe between "live" and "love" disambiguated by prev_word = "i"
+    let p_l = center_of(centers, 'l')
+    let p_i = center_of(centers, 'i')
+    let p_o = center_of(centers, 'o')
+    let p_v = center_of(centers, 'v')
+    let p_e = center_of(centers, 'e')
+    let mid_io = Pt2.new((p_i.x + p_o.x) * 0.5, (p_i.y + p_o.y) * 0.5)
+    let ambig: Vec<TrailPoint> = [
+        TrailPoint { x: p_l.x, y: p_l.y, t_ns: 1_000_000 }
+        TrailPoint { x: mid_io.x, y: mid_io.y, t_ns: 20_000_000 }
+        TrailPoint { x: p_v.x, y: p_v.y, t_ns: 40_000_000 }
+        TrailPoint { x: p_e.x, y: p_e.y, t_ns: 60_000_000 }
+    ]
+    let cands_ctx = decode_swipe(kb.dict, centers, m.unit_w, ambig.view_of(), .Off, "i")
+    assert !cands_ctx.is_empty()
+    assert cands_ctx[0] == "love"
+
+    // 2. Unambiguous contraction restoration ("dont" -> "don't") & ambiguous alternate ("its" -> ["its", "it's"])
+    let dont_path = synth_swipe_path(m, "dont", 2.0, 2.0)
+    let dont_cands = decode_swipe(kb.dict, centers, m.unit_w, dont_path.view_of(), .Off, "")
+    assert !dont_cands.is_empty()
+    assert dont_cands[0] == "don't"
+
+    let its_path = synth_swipe_path(m, "its", 2.0, 2.0)
+    let its_cands = decode_swipe(kb.dict, centers, m.unit_w, its_path.view_of(), .Off, "")
+    assert its_cands.len() >= 2
+    assert its_cands[0] == "its"
+    assert its_cands[1] == "it's"
+
+    // 3. Uneven-speed swipe (lots of slow points on h->e, fast jump to l->o) still decodes "hello"
+    let p_h = center_of(centers, 'h')
+    let uneven: Vec<TrailPoint> = []
+    let t: u64 = 1_000_000
+    for s in 0..15 {
+        let frac = s.to_f32() / 14.0
+        uneven.push(TrailPoint {
+            x: p_h.x + (p_e.x - p_h.x) * frac
+            y: p_h.y + (p_e.y - p_h.y) * frac
+            t_ns: t
+        })
+        t += 10_000_000
+    }
+    uneven.push(TrailPoint { x: p_l.x, y: p_l.y, t_ns: t })
+    uneven.push(TrailPoint { x: p_o.x, y: p_o.y, t_ns: t + 10_000_000 })
+    let uneven_cands = decode_swipe(kb.dict, centers, m.unit_w, uneven.view_of(), .Off, "")
+    assert !uneven_cands.is_empty()
+    assert uneven_cands[0] == "hello"
+
+    // 4. EV_CODE_BIGRAMS zlib load + EV_CODE_CONTEXT round-trip
+    let bg_raw = std.bytes.of_str("alpha beta\ngamma delta\n")
+    let bg_z = std.compress.deflate.deflate_zlib(bg_raw.view_of())
+    let _ = kb.apply_external(EV_CODE_BIGRAMS, bg_z.view_of())
+    assert kb.dict.bigram_rank(std.bytes.of_str("alpha").view_of(), std.bytes.of_str("beta").view_of()) == .Some(0u16)
+    let _ = kb.apply_external(EV_CODE_CONTEXT, std.bytes.of_str("Alpha").view_of())
+    assert kb.prev_word == "alpha"
 }
 
 test "swipe tap vs drag threshold and zlib dictionary loading" {

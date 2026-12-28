@@ -3,6 +3,8 @@ namespace blood_keyboard
 priv const SAMPLE_N: u64 = 32
 priv const MAX_NEAR_KEYS: u64 = 4
 priv const MAX_WORD_CHARS: u64 = 24
+priv const MAX_CORNERS: u64 = 8
+priv const INF_SCORE: f32 = 1_000_000.0
 
 @derive(Copy)
 priv struct NearKey {
@@ -87,6 +89,88 @@ pub fn normalize_points(src: [Pt2; 32], mut out: [Pt2; 32]) {
     }
 }
 
+/// Extract sharp turning points (local maxima of `1 - cos(theta) >= 0.42`, ~55+ deg turns).
+priv fn extract_corners(path: [Pt2; 32], mut out: [Pt2; 8]) -> u64 {
+    let turns: [f32; 32] = [0.0; 32]
+    for i in 2..(SAMPLE_N - 2) {
+        let v1x = path[i].x - path[i - 2].x
+        let v1y = path[i].y - path[i - 2].y
+        let v2x = path[i + 2].x - path[i].x
+        let v2y = path[i + 2].y - path[i].y
+        let l1 = std.f32.hypot(v1x, v1y)
+        let l2 = std.f32.hypot(v2x, v2y)
+        if l1 > 1.0 && l2 > 1.0 {
+            let cos_t = std.f32.clamp((v1x * v2x + v1y * v2y) / (l1 * l2), -1.0, 1.0)
+            turns[i] = 1.0 - cos_t
+        }
+    }
+
+    let count: u64 = 0
+    let last_ix: u64 = 0
+    for i in 2..(SAMPLE_N - 2) {
+        let t = turns[i]
+        if t < 0.42 { continue }
+        if t < turns[i - 1] || t < turns[i + 1] { continue }
+        if count > 0 && i - last_ix < 2 { continue }
+        out[count] = path[i]
+        last_ix = i
+        count += 1
+        if count >= MAX_CORNERS { break }
+    }
+    count
+}
+
+/// Average distance (in `unit_w`) from each sharp swipe corner to its nearest candidate key.
+priv fn corner_coverage_err(corners: [Pt2; 8], corner_count: u64, word_pts: [Pt2], inv_unit: f32) -> f32 {
+    if corner_count == 0 || word_pts.is_empty() { return 0.0 }
+    let sum: f32 = 0.0
+    for ci in 0..corner_count {
+        let cp = corners[ci]
+        let best = Pt2.dist(cp, word_pts[0])
+        for wi in 1..word_pts.len() {
+            let d = Pt2.dist(cp, word_pts[wi])
+            if d < best { best = d }
+        }
+        sum = sum + best * inv_unit
+    }
+    sum / corner_count.to_f32()
+}
+
+/// Monotone DTW-style alignment of `word_pts[0..k]` onto the 32 resampled swipe samples.
+/// Handles uneven swipe speeds and pauses while penalizing skipped letters.
+priv fn ordered_key_pass_err(swipe_loc: [Pt2; 32], word_pts: [Pt2], inv_unit: f32) -> f32 {
+    let k = word_pts.len()
+    if k == 0 { return INF_SCORE }
+
+    let prev: [f32; 32] = [INF_SCORE; 32]
+    let cur: [f32; 32] = [INF_SCORE; 32]
+
+    // First letter must align near the start of the swipe.
+    for j in 0..6 {
+        prev[j] = Pt2.dist(word_pts[0], swipe_loc[j]) * inv_unit
+    }
+
+    for li in 1..k {
+        let wp = word_pts[li]
+        let run_min = INF_SCORE
+        for j in 0..SAMPLE_N {
+            if prev[j] < run_min { run_min = prev[j] }
+            let d = Pt2.dist(wp, swipe_loc[j]) * inv_unit
+            cur[j] = if run_min < INF_SCORE { run_min + d } else { INF_SCORE }
+        }
+        for j in 0..SAMPLE_N {
+            prev[j] = cur[j]
+        }
+    }
+
+    // Last letter must align near the end of the swipe.
+    let best_end = INF_SCORE
+    for j in (SAMPLE_N - 6)..SAMPLE_N {
+        if prev[j] < best_end { best_end = prev[j] }
+    }
+    best_end / k.to_f32()
+}
+
 priv fn nearest_keys(centers: [Pt2; 26], pt: Pt2, max_dist: f32, mut out: [NearKey; 4]) -> u64 {
     let count: u64 = 0
     for k in 0..26 {
@@ -101,7 +185,6 @@ priv fn nearest_keys(centers: [Pt2; 26], pt: Pt2, max_dist: f32, mut out: [NearK
         } else {
             continue
         }
-        // Keep sorted ascending by distance (insertion step on 4 elements).
         let j = count - 1
         while j > 0 && out[j].dist < out[j - 1].dist {
             let tmp = out[j - 1]
@@ -142,13 +225,23 @@ priv fn apply_shift_case(move word: str, shift: ShiftState) -> str {
     b.to_str() catch { std.Malformed { .. } => word }
 }
 
-/// Decode a raw swipe path into up to 3 frequency- and geometry-ranked English words (SHARK²).
+priv fn push_unique_candidate(mut out: Vec<str>, move cand: str) {
+    if out.len() >= 3 || cand.is_empty() { return }
+    for i in 0..out.len() {
+        if out[i] == cand { return }
+    }
+    out.push(move cand)
+}
+
+/// Decode a swipe path into up to 3 candidates combining monotone key-passing DP,
+/// sharp-corner coverage, SHARK² location+shape matching, bigram context, and contractions.
 pub fn decode_swipe(
     dict: Dictionary,
     centers: [Pt2; 26],
     unit_w: f32,
     raw_points: [TrailPoint],
     shift: ShiftState,
+    prev_word: str,
 ) -> Vec<str> {
     if raw_points.len() < 2 || dict.word_count == 0 { return [] }
 
@@ -163,6 +256,9 @@ pub fn decode_swipe(
     if swipe_len < SWIPE_START_DP * 0.5 { return [] }
     normalize_points(swipe_loc, mut swipe_shape)
 
+    let corners: [Pt2; 8] = [Pt2.new(0.0, 0.0); 8]
+    let corner_count = extract_corners(swipe_loc, mut corners)
+
     let inv_unit = 1.0 / std.f32.max(unit_w, 1.0)
     let max_endpoint_dist = std.f32.max(unit_w * 2.1, 48.0)
 
@@ -173,13 +269,15 @@ pub fn decode_swipe(
     if s_count == 0 || e_count == 0 { return [] }
 
     let empty_entry = WordEntry { start: 0, len: 0, rank: 0 }
-    let top: [ScoredWord; 3] = [ScoredWord { entry: empty_entry, score: 1_000_000.0, valid: false }; 3]
+    let top: [ScoredWord; 3] = [ScoredWord { entry: empty_entry, score: INF_SCORE, valid: false }; 3]
 
     let word_pts: [Pt2; 24] = [Pt2.new(0.0, 0.0); 24]
     let tmpl_loc: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
     let tmpl_shape: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
 
     let blob = dict.blob.view_of()
+    let prev_bytes = std.bytes.of_str(prev_word)
+    let prev_slice = prev_bytes.view_of()
 
     for si in 0..s_count {
         let sk = start_keys[si]
@@ -206,14 +304,20 @@ pub fn decode_swipe(
                 }
                 if k_len < 2 { continue }
 
-                // Quick arc-length pre-filter before full 32-point scoring.
                 let ideal_len: f32 = 0.0
                 for ki in 1..k_len {
                     ideal_len = ideal_len + Pt2.dist(word_pts[ki - 1], word_pts[ki])
                 }
-                if ideal_len < swipe_len * 0.35 || ideal_len > swipe_len * 2.5 { continue }
+                if ideal_len < swipe_len * 0.32 || ideal_len > swipe_len * 2.6 { continue }
 
-                let _ = resample_points(word_pts[0..k_len], mut tmpl_loc)
+                let wp_slice = word_pts[0..k_len]
+                let key_pass_err = ordered_key_pass_err(swipe_loc, wp_slice, inv_unit)
+                // Fast reject when candidate misses letters badly.
+                if key_pass_err > 2.2 { continue }
+
+                let corner_err = corner_coverage_err(corners, corner_count, wp_slice, inv_unit)
+
+                let _ = resample_points(wp_slice, mut tmpl_loc)
                 normalize_points(tmpl_loc, mut tmpl_shape)
 
                 let loc_sum: f32 = 0.0
@@ -225,9 +329,20 @@ pub fn decode_swipe(
                 let loc_err = loc_sum / SAMPLE_N.to_f32()
                 let shape_err = shape_sum / SAMPLE_N.to_f32()
 
-                // Frequency prior: gentle log-rank penalty so common words win close ties.
-                let freq_pen = 0.042 * std.f32.log1p(entry.rank.to_f32())
-                let score = loc_err * 0.65 + shape_err * 1.45 + end_bonus + freq_pen
+                let unigram_pen = 0.042 * std.f32.log1p(entry.rank.to_f32())
+                let word_slice = blob[wstart..(wstart + wlen)]
+                let bigram_bonus: f32 = match dict.bigram_rank(prev_slice, word_slice) {
+                    .Some(brank) => std.f32.clamp(0.48 - 0.032 * std.f32.log1p(brank.to_f32()), 0.14, 0.48)
+                    .None => 0.0
+                }
+
+                let score = key_pass_err * 0.85
+                    + corner_err * 0.55
+                    + loc_err * 0.40
+                    + shape_err * 0.90
+                    + end_bonus
+                    + unigram_pen
+                    - bigram_bonus
 
                 insert_top3(mut top, ScoredWord { entry: entry, score: score, valid: true })
             }
@@ -238,7 +353,11 @@ pub fn decode_swipe(
     for i in 0..3 {
         if top[i].valid {
             if dict.word_str(top[i].entry) is .Some(w) && !w.is_empty() {
-                results.push(apply_shift_case(move w, shift))
+                let (primary, alt) = restore_contraction(move w)
+                push_unique_candidate(mut results, apply_shift_case(move primary, shift))
+                if i == 0 && alt is .Some(alt_word) {
+                    push_unique_candidate(mut results, apply_shift_case(move alt_word, shift))
+                }
             }
         }
     }

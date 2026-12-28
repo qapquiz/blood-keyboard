@@ -33,8 +33,11 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     private static final int EV_CODE_THEME = 2;
     private static final int EV_CODE_INSETS = 3;
     private static final int EV_CODE_DICT = 4;
+    private static final int EV_CODE_CONTEXT = 5;
+    private static final int EV_CODE_BIGRAMS = 6;
 
     private static volatile byte[] cachedDictBytes;
+    private static volatile byte[] cachedBigramBytes;
 
     private FrameLayout container;
     private BloodView bloodView;
@@ -42,6 +45,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     private int systemNavBarHeightPx;
     private int currentNavBottomPx;
     private boolean dictSentForView;
+    private boolean bigramsSentForView;
     private int lastSwipedTotalChars;
     private boolean lastSwipedHadLeadingSpace;
 
@@ -63,6 +67,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         systemNavBarHeightPx = resolveSystemNavBarHeightPx();
         currentNavBottomPx = systemNavBarHeightPx;
         dictSentForView = false;
+        bigramsSentForView = false;
         resetSwipeUndo();
 
         // InputMethodService.setInputView() replaces the root view's LayoutParams with
@@ -91,11 +96,13 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
                 sendBottomInset(currentNavBottomPx);
                 sendEditorInfo(getCurrentInputEditorInfo());
                 sendDictionaryIfNeeded();
+                sendPreviousWordContext();
             }
 
             @Override
             public void onViewDetachedFromWindow(View v) {
                 dictSentForView = false;
+                bigramsSentForView = false;
             }
         });
 
@@ -135,6 +142,16 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         sendBottomInset(currentNavBottomPx);
         sendEditorInfo(info);
         sendDictionaryIfNeeded();
+        sendPreviousWordContext();
+    }
+
+    @Override
+    public void onUpdateSelection(
+            int oldSelStart, int oldSelEnd,
+            int newSelStart, int newSelEnd,
+            int candidatesStart, int candidatesEnd) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
+        sendPreviousWordContext();
     }
 
     @Override
@@ -160,33 +177,79 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         lastSwipedHadLeadingSpace = false;
     }
 
-    private byte[] loadDictBytes() {
-        byte[] cached = cachedDictBytes;
-        if (cached != null) return cached;
-        try (InputStream in = getAssets().open("en_words.zlib");
-             ByteArrayOutputStream out = new ByteArrayOutputStream(200_000)) {
+    private byte[] loadAssetBytes(String assetName) {
+        try (InputStream in = getAssets().open(assetName);
+             ByteArrayOutputStream out = new ByteArrayOutputStream(160_000)) {
             byte[] buf = new byte[16_384];
             int n;
             while ((n = in.read(buf)) >= 0) {
                 if (n > 0) out.write(buf, 0, n);
             }
-            byte[] result = out.toByteArray();
-            cachedDictBytes = result;
-            return result;
+            return out.toByteArray();
         } catch (IOException e) {
-            Log.e(TAG, "Failed to load en_words.zlib asset", e);
+            Log.e(TAG, "Failed to load asset " + assetName, e);
             return null;
         }
     }
 
     private void sendDictionaryIfNeeded() {
-        if (dictSentForView || bloodView == null) return;
-        byte[] dict = loadDictBytes();
-        if (dict != null && dict.length > 0) {
-            if (bloodView.postEvent(EV_CODE_DICT, dict)) {
+        if (bloodView == null) return;
+        if (!dictSentForView) {
+            byte[] dict = cachedDictBytes;
+            if (dict == null) {
+                dict = loadAssetBytes("en_words.zlib");
+                if (dict != null) cachedDictBytes = dict;
+            }
+            if (dict != null && dict.length > 0 && bloodView.postEvent(EV_CODE_DICT, dict)) {
                 dictSentForView = true;
             }
         }
+        if (!bigramsSentForView) {
+            byte[] bg = cachedBigramBytes;
+            if (bg == null) {
+                bg = loadAssetBytes("en_bigrams.zlib");
+                if (bg != null) cachedBigramBytes = bg;
+            }
+            if (bg != null && bg.length > 0 && bloodView.postEvent(EV_CODE_BIGRAMS, bg)) {
+                bigramsSentForView = true;
+            }
+        }
+    }
+
+    private void sendPreviousWordContext() {
+        if (bloodView == null) return;
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        CharSequence before = ic.getTextBeforeCursor(40, 0);
+        String prev = extractPreviousWord(before);
+        byte[] bytes = prev.isEmpty() ? null : prev.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        bloodView.postEvent(EV_CODE_CONTEXT, bytes);
+    }
+
+    private static String extractPreviousWord(CharSequence before) {
+        if (before == null || before.length() == 0) return "";
+        int end = before.length();
+        // Skip trailing horizontal whitespace between previous word and cursor.
+        while (end > 0) {
+            char c = before.charAt(end - 1);
+            if (c == ' ' || c == '\t') end--;
+            else break;
+        }
+        if (end == 0) return "";
+        int start = end;
+        while (start > 0) {
+            char c = before.charAt(start - 1);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'') start--;
+            else break;
+        }
+        if (start == end) return "";
+        StringBuilder sb = new StringBuilder(end - start);
+        for (int i = start; i < end; i++) {
+            char c = before.charAt(i);
+            if (c >= 'A' && c <= 'Z') sb.append((char) (c + 32));
+            else if (c >= 'a' && c <= 'z') sb.append(c);
+        }
+        return sb.toString();
     }
 
     private int dpToPx(float dp) {
@@ -284,6 +347,9 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         ic.commitText(text, 1);
+        if (" ".equals(text)) {
+            sendPreviousWordContext();
+        }
     }
 
     @Override
