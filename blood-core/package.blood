@@ -23,6 +23,7 @@ Package {
             "blood_ime_commit_swipe",
             "blood_ime_replace_swipe",
             "blood_ime_delete_backward",
+            "blood_ime_delete_word_backward",
             "blood_ime_enter",
             "blood_ime_switch_ime",
             "blood_ime_haptic",

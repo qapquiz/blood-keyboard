@@ -1560,9 +1560,108 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return true;
     }
 
+    private volatile boolean keyboardTouchMode;
+    private int kbPointerId = MotionEvent.INVALID_POINTER_ID;
+    private float kbLastX, kbLastY;
+
+    /**
+     * Opt into low-latency IME touch mode: disables scroll/pinch interception,
+     * enables two-thumb roll-over on ACTION_POINTER_DOWN, and fires haptic on touch down.
+     */
+    public void setKeyboardTouchMode(boolean enabled) {
+        keyboardTouchMode = enabled;
+    }
+
     @Override public boolean onTouchEvent(MotionEvent e) {
+        if (keyboardTouchMode) return queueKeyboardTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) clearIntercept();
         return queueTouch(e, false);
+    }
+
+    private boolean queueKeyboardTouch(MotionEvent e) {
+        if (!ready) return false;
+        Handler owner = worker;
+        if (owner == null) return false;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            performHapticFeedback(
+                    android.view.HapticFeedbackConstants.KEYBOARD_TAP,
+                    android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+        }
+        touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
+        updateRate();
+        MotionEvent copy = MotionEvent.obtain(e);
+        owner.post(() -> {
+            if (worker == owner && ready) handleKeyboardTouch(copy);
+            copy.recycle();
+        });
+        requestFrame();
+        return true;
+    }
+
+    private void handleKeyboardTouch(MotionEvent e) {
+        long ns = e.getEventTime() * 1000000L;
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (kbPointerId != MotionEvent.INVALID_POINTER_ID) {
+                send(BLUR, 0, 0, 0, ns, null);
+            }
+            kbPointerId = e.getPointerId(0);
+            kbLastX = e.getX(0);
+            kbLastY = e.getY(0);
+            send(DOWN, 0, dp(kbLastX), dp(kbLastY), ns, null);
+            return;
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            // Two-thumb roll-over: commit the first finger immediately before pressing the new key.
+            if (kbPointerId != MotionEvent.INVALID_POINTER_ID) {
+                int oldIdx = e.findPointerIndex(kbPointerId);
+                float ox = oldIdx >= 0 ? e.getX(oldIdx) : kbLastX;
+                float oy = oldIdx >= 0 ? e.getY(oldIdx) : kbLastY;
+                send(UP, 0, dp(ox), dp(oy), ns, null);
+            }
+            int idx = e.getActionIndex();
+            kbPointerId = e.getPointerId(idx);
+            kbLastX = e.getX(idx);
+            kbLastY = e.getY(idx);
+            send(DOWN, 0, dp(kbLastX), dp(kbLastY), ns, null);
+            return;
+        }
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (kbPointerId == MotionEvent.INVALID_POINTER_ID) return;
+            int idx = e.findPointerIndex(kbPointerId);
+            if (idx < 0) return;
+            kbLastX = e.getX(idx);
+            kbLastY = e.getY(idx);
+            send(MOVE, 0, dp(kbLastX), dp(kbLastY), ns, null);
+            return;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            int idx = e.getActionIndex();
+            if (e.getPointerId(idx) == kbPointerId) {
+                float ux = e.getX(idx);
+                float uy = e.getY(idx);
+                kbPointerId = MotionEvent.INVALID_POINTER_ID;
+                send(UP, 0, dp(ux), dp(uy), ns, null);
+            }
+            return;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            if (kbPointerId != MotionEvent.INVALID_POINTER_ID) {
+                int idx = e.findPointerIndex(kbPointerId);
+                float ux = idx >= 0 ? e.getX(idx) : e.getX();
+                float uy = idx >= 0 ? e.getY(idx) : e.getY();
+                kbPointerId = MotionEvent.INVALID_POINTER_ID;
+                send(UP, 0, dp(ux), dp(uy), ns, null);
+            }
+            return;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            if (kbPointerId != MotionEvent.INVALID_POINTER_ID) {
+                kbPointerId = MotionEvent.INVALID_POINTER_ID;
+                send(BLUR, 0, 0, 0, ns, null);
+            }
+        }
     }
 
     private boolean queueTouch(MotionEvent e, boolean fromEditor) {

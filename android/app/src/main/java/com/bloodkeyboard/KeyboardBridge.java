@@ -14,6 +14,7 @@ public final class KeyboardBridge {
         void onCommitSwipedWord(String word);
         void onReplaceSwipedWord(String word);
         void onDeleteBackward(int count);
+        void onDeleteWordBackward();
         void onEnter();
         void onSwitchIme();
         void onHaptic();
@@ -78,6 +79,14 @@ public final class KeyboardBridge {
         MAIN.post(() -> {
             Host host = activeHost;
             if (host != null) host.onDeleteBackward(count);
+        });
+    }
+
+    // Called from JNI (keyboard_bridge.c)
+    public static void onDeleteWordBackward() {
+        MAIN.post(() -> {
+            Host host = activeHost;
+            if (host != null) host.onDeleteWordBackward();
         });
     }
 

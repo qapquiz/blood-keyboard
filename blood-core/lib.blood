@@ -74,6 +74,7 @@ pub enum ImeAction {
     CommitSwipedWord { text: str }
     ReplaceSwipedWord { text: str }
     DeleteBackward { count: i32 }
+    DeleteWordBackward
     Enter
     SwitchIme
     Haptic
@@ -140,6 +141,18 @@ priv fn ascii_upper(ch: u32) -> u32 {
     if ch >= 'a' && ch <= 'z' { ch - 32u32 } else { ch }
 }
 
+pub const BKSP_HOLD_DELAY_NS: u64 = 360_000_000
+pub const BKSP_CHAR_REPEAT_NS: u64 = 55_000_000
+pub const BKSP_WORD_REPEAT_NS: u64 = 110_000_000
+pub const BKSP_WORD_STAGE_REPEATS: u32 = 18
+
+@derive(Copy)
+pub struct BackspaceHold {
+    pub active: bool = false
+    pub next_ns: u64 = 0
+    pub repeats: u32 = 0
+}
+
 /// Core pure-Blood keyboard model implementing `ui.App<KeyMsg>`.
 pub struct Keyboard {
     pub layer: Layer = .Alpha
@@ -153,6 +166,7 @@ pub struct Keyboard {
     pub dirty: bool = false
     pub outbox: Vec<ImeAction> = []
     pub swipe: SwipeState = SwipeState.new()
+    pub bksp: BackspaceHold = BackspaceHold {}
     pub dict: Dictionary = Dictionary.fallback()
     pub prev_word: str = ""
     pub suggestions: Vec<str> = []
@@ -181,6 +195,36 @@ pub fn Keyboard.set_bottom_inset(mut k: Keyboard, bottom: f32) -> bool {
     if k.bottom_inset == clean { return false }
     k.bottom_inset = clean
     true
+}
+
+/// Immediate Backspace press on touch down + arm Gboard-style hold-to-delete repeat.
+pub fn Keyboard.begin_backspace_hold(mut k: Keyboard, now_ns: u64) -> bool {
+    let cleared_sugg = !k.suggestions.is_empty()
+    k.suggestions.clear()
+    k.bksp.active = true
+    k.bksp.next_ns = now_ns + BKSP_HOLD_DELAY_NS
+    k.bksp.repeats = 0
+    k.outbox.push(.DeleteBackward { count: 1 })
+    cleared_sugg
+}
+
+/// Advance Backspace repeat timer on `EV_TICK`: char-by-char, then accelerated word-by-word.
+pub fn Keyboard.tick_backspace_hold(mut k: Keyboard, now_ns: u64) {
+    if !k.bksp.active || now_ns < k.bksp.next_ns { return }
+    k.bksp.repeats += 1
+    k.outbox.push(.Haptic)
+    if k.bksp.repeats <= BKSP_WORD_STAGE_REPEATS {
+        k.outbox.push(.DeleteBackward { count: 1 })
+        k.bksp.next_ns = now_ns + BKSP_CHAR_REPEAT_NS
+    } else {
+        k.outbox.push(.DeleteWordBackward)
+        k.bksp.next_ns = now_ns + BKSP_WORD_REPEAT_NS
+    }
+}
+
+pub fn Keyboard.end_backspace_hold(mut k: Keyboard) {
+    k.bksp.active = false
+    k.bksp.repeats = 0
 }
 
 priv fn normalize_context_word(raw: str) -> str {
@@ -642,7 +686,6 @@ impl ui.App<KeyMsg> for Keyboard {
     }
 
     fn on(mut k: Keyboard, msg: KeyMsg, mut _cmds: ui.Cmds<KeyMsg>) {
-        k.outbox.push(.Haptic)
         match msg {
             .Char { ch } => {
                 k.suggestions.clear()
@@ -692,6 +735,7 @@ impl ui.App<KeyMsg> for Keyboard {
             .SetLayer { layer } => {
                 k.suggestions.clear()
                 k.swipe.clear()
+                k.end_backspace_hold()
                 k.layer = layer
                 if layer != .Alpha {
                     k.shift = .Off
@@ -751,9 +795,8 @@ test "typing with shift auto-unshifts and caps lock stays active" {
     kb.on(.Char { ch: 'H' }, mut cmds)
     assert kb.shift == .Off
     let acts = kb.take_actions()
-    assert acts.len() == 2
-    assert acts[0] == .Haptic
-    assert acts[1] == .CommitText { text: "H" }
+    assert acts.len() == 1
+    assert acts[0] == .CommitText { text: "H" }
 
     // Double shift engages Caps Lock
     kb.on(.Shift, mut cmds)
@@ -764,7 +807,7 @@ test "typing with shift auto-unshifts and caps lock stays active" {
     kb.on(.Char { ch: 'I' }, mut cmds)
     assert kb.shift == .Locked
     let acts2 = kb.take_actions()
-    assert acts2[1] == .CommitText { text: "I" }
+    assert acts2[0] == .CommitText { text: "I" }
 }
 
 test "layer switching, editor info, and snapshot round-trip" {
@@ -805,12 +848,54 @@ test "actions, quick snippets, theme toggle, and insets" {
     assert !kb.dark_mode
 
     let acts = kb.take_actions()
-    assert acts.len() == 11
-    assert acts[1] == .CommitText { text: ".com" }
-    assert acts[3] == .CommitText { text: " " }
-    assert acts[5] == .DeleteBackward { count: 1 }
-    assert acts[7] == .Enter
-    assert acts[9] == .SwitchIme
+    assert acts.len() == 5
+    assert acts[0] == .CommitText { text: ".com" }
+    assert acts[1] == .CommitText { text: " " }
+    assert acts[2] == .DeleteBackward { count: 1 }
+    assert acts[3] == .Enter
+    assert acts[4] == .SwitchIme
+}
+
+test "backspace hold deletes immediately, repeats chars, then accelerates to words" {
+    let kb = Keyboard.new()
+    kb.set_viewport(411.0, 324.0)
+    let _ = kb.set_bottom_inset(48.0)
+    let m = kb.metrics()
+
+    let r3_y = m.pad_top + m.toolbar_h + m.gap_y + (m.key_h + m.gap_y) * 2.0 + m.key_h * 0.5
+    let bksp_x = m.pad_x + m.usable_w - m.mod_w * 0.5
+    assert point_in_backspace(m, bksp_x, r3_y)
+
+    let t: u64 = 1_000_000_000
+    let _ = kb.begin_backspace_hold(t)
+    let init_acts = kb.take_actions()
+    assert init_acts.len() == 1
+    assert init_acts[0] == .DeleteBackward { count: 1 }
+
+    // Before initial hold delay, no repeat fires.
+    kb.tick_backspace_hold(t + 200_000_000)
+    assert kb.take_actions().is_empty()
+
+    // After initial delay, char-by-char repeat fires for first 18 ticks.
+    t += BKSP_HOLD_DELAY_NS
+    for _ in 0..BKSP_WORD_STAGE_REPEATS {
+        kb.tick_backspace_hold(t)
+        let r = kb.take_actions()
+        assert r.len() == 2
+        assert r[0] == .Haptic
+        assert r[1] == .DeleteBackward { count: 1 }
+        t += BKSP_CHAR_REPEAT_NS
+    }
+
+    // Subsequent hold ticks accelerate to whole-word deletion.
+    kb.tick_backspace_hold(t)
+    let w = kb.take_actions()
+    assert w.len() == 2
+    assert w[0] == .Haptic
+    assert w[1] == .DeleteWordBackward
+
+    kb.end_backspace_hold()
+    assert !kb.bksp.active
 }
 
 test "swipe decoder matches clean and noisy word paths with shift" {

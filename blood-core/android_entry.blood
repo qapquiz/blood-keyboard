@@ -6,6 +6,7 @@ extern service AndroidBridge {
     fn commit_swipe(bytes: [u8]) = "blood_ime_commit_swipe"
     fn replace_swipe(bytes: [u8]) = "blood_ime_replace_swipe"
     fn delete_backward(count: i32) = "blood_ime_delete_backward"
+    fn delete_word_backward() = "blood_ime_delete_word_backward"
     fn enter() = "blood_ime_enter"
     fn switch_ime() = "blood_ime_switch_ime"
     fn haptic() = "blood_ime_haptic"
@@ -33,6 +34,7 @@ priv fn flush_actions(mut kb: Keyboard) needs { AndroidBridge } {
                 AndroidBridge.replace_swipe(bytes.view_of())
             }
             .DeleteBackward { count } => AndroidBridge.delete_backward(count)
+            .DeleteWordBackward => AndroidBridge.delete_word_backward()
             .Enter => AndroidBridge.enter()
             .SwitchIme => AndroidBridge.switch_ime()
             .Haptic => AndroidBridge.haptic()
@@ -101,17 +103,37 @@ pub fn android_event(
         let x = a.to_f32() / 16.0
         let y = b.to_f32() / 16.0
         let m = session.kb.metrics()
-        if session.kb.layer == .Alpha && point_in_alpha_letters(m, x, y) {
+        extra_flags = extra_flags | ui.android.REQ_CAPTURE
+        if point_in_backspace(m, x, y) {
+            session.kb.swipe.clear()
+            if session.kb.begin_backspace_hold(now_ns) {
+                session.surface.inner.window.invalidate()
+            }
+            flush_actions(mut session.kb)
+        } else if session.kb.layer == .Alpha && point_in_alpha_letters(m, x, y) {
+            session.kb.end_backspace_hold()
             session.kb.swipe.begin_down(x, y, now_ns)
-            extra_flags = extra_flags | ui.android.REQ_CAPTURE
         } else {
+            session.kb.end_backspace_hold()
             session.kb.swipe.clear()
         }
         let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
         ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
         flush_actions(mut session.kb)
     } else if kind == ui.engine.EV_MOVE {
-        if session.kb.swipe.phase == .PendingTap || session.kb.swipe.phase == .Swiping {
+        if session.kb.bksp.active {
+            let x = a.to_f32() / 16.0
+            let y = b.to_f32() / 16.0
+            let m = session.kb.metrics()
+            // Stop repeating if finger drifts well off Backspace.
+            let r1_top = m.pad_top + m.toolbar_h + m.gap_y
+            let r3_top = r1_top + (m.key_h + m.gap_y) * 2.0
+            let left = m.pad_x + m.usable_w - m.mod_w - 18.0
+            if x < left || y < r3_top - 18.0 || y > r3_top + m.key_h + 18.0 {
+                session.kb.end_backspace_hold()
+                ui.android.cancel(mut session.surface.inner.window)
+            }
+        } else if session.kb.swipe.phase == .PendingTap || session.kb.swipe.phase == .Swiping {
             let x = a.to_f32() / 16.0
             let y = b.to_f32() / 16.0
             let started = session.kb.swipe.push_move(x, y, now_ns)
@@ -131,7 +153,11 @@ pub fn android_event(
             flush_actions(mut session.kb)
         }
     } else if kind == ui.engine.EV_UP {
-        if session.kb.swipe.phase == .Swiping {
+        if session.kb.bksp.active {
+            session.kb.end_backspace_hold()
+            // Initial delete already fired on EV_DOWN; cancel press highlight without double-deleting.
+            ui.android.cancel(mut session.surface.inner.window)
+        } else if session.kb.swipe.phase == .Swiping {
             let x = a.to_f32() / 16.0
             let y = b.to_f32() / 16.0
             let _ = session.kb.swipe.push_move(x, y, now_ns)
@@ -145,6 +171,7 @@ pub fn android_event(
             flush_actions(mut session.kb)
         }
     } else if kind == ui.engine.EV_BLUR {
+        session.kb.end_backspace_hold()
         if session.kb.swipe.phase == .PendingTap || session.kb.swipe.phase == .Swiping {
             session.kb.swipe.clear()
             session.surface.inner.window.invalidate()
@@ -156,8 +183,14 @@ pub fn android_event(
         if kind == ui.engine.EV_RESIZE {
             session.kb.set_viewport(a.to_f32() / 16.0, b.to_f32() / 16.0)
         }
-        if kind == ui.engine.EV_TICK && session.kb.swipe.tick(now_ns) {
-            session.surface.inner.window.invalidate()
+        if kind == ui.engine.EV_TICK {
+            if session.kb.bksp.active {
+                session.kb.tick_backspace_hold(now_ns)
+                flush_actions(mut session.kb)
+            }
+            if session.kb.swipe.tick(now_ns) {
+                session.surface.inner.window.invalidate()
+            }
         }
         let ev = ui.engine.HostEvent {
             kind: kind
@@ -174,7 +207,7 @@ pub fn android_event(
         }
     }
 
-    if session.kb.swipe.wants_frame() {
+    if session.kb.swipe.wants_frame() || session.kb.bksp.active {
         extra_flags = extra_flags | ui.android.REQ_WANTS_FRAME
     }
     let dirty = session.kb.dirty

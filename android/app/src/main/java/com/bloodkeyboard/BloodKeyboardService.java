@@ -48,6 +48,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     private boolean bigramsSentForView;
     private int lastSwipedTotalChars;
     private boolean lastSwipedHadLeadingSpace;
+    private boolean ignoreNextSelectionReset;
 
     @Override
     public void onCreate() {
@@ -85,6 +86,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
 
         bloodView = new BloodView(this, BloodView.Blending.SRGB);
         bloodView.setHapticFeedbackEnabled(true);
+        bloodView.setKeyboardTouchMode(true);
         container.addView(bloodView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 baseHeightPx + currentNavBottomPx));
@@ -151,7 +153,17 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
             int newSelStart, int newSelEnd,
             int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
-        sendPreviousWordContext();
+        // Avoid synchronous Binder getTextBeforeCursor() IPC on every single typed char;
+        // only refresh context when the cursor jumps non-contiguously (e.g., user tapped elsewhere).
+        int delta = Math.abs(newSelStart - oldSelStart);
+        if (ignoreNextSelectionReset) {
+            ignoreNextSelectionReset = false;
+            return;
+        }
+        if (delta > 1 || newSelStart != newSelEnd) {
+            resetSwipeUndo();
+            sendPreviousWordContext();
+        }
     }
 
     @Override
@@ -362,6 +374,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         ic.commitText(out, 1);
         lastSwipedTotalChars = out.length();
         lastSwipedHadLeadingSpace = needSpace;
+        ignoreNextSelectionReset = true;
     }
 
     @Override
@@ -378,6 +391,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         ic.commitText(out, 1);
         ic.endBatchEdit();
         lastSwipedTotalChars = out.length();
+        ignoreNextSelectionReset = true;
     }
 
     @Override
@@ -396,6 +410,42 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
             resetSwipeUndo();
             ic.deleteSurroundingText(count, 0);
         }
+    }
+
+    @Override
+    public void onDeleteWordBackward() {
+        resetSwipeUndo();
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        CharSequence selected = ic.getSelectedText(0);
+        if (!TextUtils.isEmpty(selected)) {
+            ic.commitText("", 1);
+            return;
+        }
+        CharSequence before = ic.getTextBeforeCursor(64, 0);
+        if (before == null || before.length() == 0) return;
+        int len = before.length();
+        int i = len;
+        // Consume trailing spaces/tabs first.
+        while (i > 0 && (before.charAt(i - 1) == ' ' || before.charAt(i - 1) == '\t')) {
+            i--;
+        }
+        if (i == 0) {
+            ic.deleteSurroundingText(len, 0);
+            return;
+        }
+        // Stop at newline if that's the only thing left; otherwise consume the preceding word/token.
+        if (before.charAt(i - 1) == '\n') {
+            i--;
+        } else if (Character.isLetterOrDigit(before.charAt(i - 1)) || before.charAt(i - 1) == '\'') {
+            while (i > 0 && (Character.isLetterOrDigit(before.charAt(i - 1)) || before.charAt(i - 1) == '\'')) {
+                i--;
+            }
+        } else {
+            i--;
+        }
+        int toDelete = Math.max(1, len - i);
+        ic.deleteSurroundingText(toDelete, 0);
     }
 
     @Override

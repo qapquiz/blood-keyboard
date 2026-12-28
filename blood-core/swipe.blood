@@ -124,6 +124,16 @@ pub fn point_in_alpha_letters(m: LayoutMetrics, x: f32, y: f32) -> bool {
     true
 }
 
+/// True when `(x, y)` lies on the Backspace key (same bounds across all 3 layers).
+pub fn point_in_backspace(m: LayoutMetrics, x: f32, y: f32) -> bool {
+    let r1_top = m.pad_top + m.toolbar_h + m.gap_y
+    let r3_top = r1_top + (m.key_h + m.gap_y) * 2.0
+    let r3_bot = r3_top + m.key_h
+    let left = m.pad_x + m.usable_w - m.mod_w
+    let right = m.pad_x + m.usable_w
+    y >= r3_top && y <= r3_bot && x >= left && x <= right
+}
+
 @derive(Copy, Eq, Show)
 pub enum SwipePhase {
     Idle
