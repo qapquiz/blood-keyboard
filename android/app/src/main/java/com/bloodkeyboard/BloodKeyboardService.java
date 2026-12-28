@@ -41,23 +41,35 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     }
 
     @Override
+    public boolean onEvaluateFullscreenMode() {
+        return false;
+    }
+
+    @Override
     public View onCreateInputView() {
         KeyboardBridge.setHost(this);
         baseHeightPx = dpToPx(BASE_KEYBOARD_HEIGHT_DP);
         systemNavBarHeightPx = resolveSystemNavBarHeightPx();
-        // Reserve IME nav bar clearance immediately until live insets refine it.
         currentNavBottomPx = systemNavBarHeightPx;
 
-        container = new FrameLayout(this);
-        container.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                baseHeightPx + currentNavBottomPx));
+        // InputMethodService.setInputView() replaces the root view's LayoutParams with
+        // (MATCH_PARENT, WRAP_CONTENT). Enforce exact keyboard height here and on bloodView
+        // so the SurfaceView never expands to fill the screen.
+        container = new FrameLayout(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int targetHeight = baseHeightPx + currentNavBottomPx;
+                super.onMeasure(
+                        widthMeasureSpec,
+                        MeasureSpec.makeMeasureSpec(targetHeight, MeasureSpec.EXACTLY));
+            }
+        };
 
         bloodView = new BloodView(this, BloodView.Blending.SRGB);
         bloodView.setHapticFeedbackEnabled(true);
         container.addView(bloodView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+                baseHeightPx + currentNavBottomPx));
 
         bloodView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override
@@ -75,17 +87,27 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
             int effectiveBottom = computeEffectiveBottomInsetPx(insets);
             if (effectiveBottom != currentNavBottomPx) {
                 currentNavBottomPx = effectiveBottom;
-                ViewGroup.LayoutParams lp = container.getLayoutParams();
-                if (lp != null) {
-                    lp.height = baseHeightPx + effectiveBottom;
-                    container.setLayoutParams(lp);
-                }
+                updateHeights();
             }
             sendBottomInset(currentNavBottomPx);
             return bloodView.onApplyWindowInsets(insets);
         });
 
         return container;
+    }
+
+    private void updateHeights() {
+        int totalHeight = baseHeightPx + currentNavBottomPx;
+        if (bloodView != null) {
+            ViewGroup.LayoutParams blp = bloodView.getLayoutParams();
+            if (blp != null && blp.height != totalHeight) {
+                blp.height = totalHeight;
+                bloodView.setLayoutParams(blp);
+            }
+        }
+        if (container != null) {
+            container.requestLayout();
+        }
     }
 
     @Override
