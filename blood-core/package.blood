@@ -20,6 +20,8 @@ Package {
             "blood_android_snapshot",
             "blood_keyboard_jni_init",
             "blood_ime_commit_text",
+            "blood_ime_commit_swipe",
+            "blood_ime_replace_swipe",
             "blood_ime_delete_backward",
             "blood_ime_enter",
             "blood_ime_switch_ime",

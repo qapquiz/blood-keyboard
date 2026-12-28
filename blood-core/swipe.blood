@@ -1,0 +1,289 @@
+namespace blood_keyboard
+
+/// 2D point in logical dp.
+@derive(Copy, Eq)
+pub struct Pt2 {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn Pt2.new(x: f32, y: f32) -> Pt2 {
+    Pt2 { x: x, y: y }
+}
+
+pub fn Pt2.dist(a: Pt2, b: Pt2) -> f32 {
+    std.f32.hypot(b.x - a.x, b.y - a.y)
+}
+
+pub fn Pt2.dist_sq(a: Pt2, b: Pt2) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    dx * dx + dy * dy
+}
+
+/// Shared keyboard layout measurements used by both `Keyboard.draw` and swipe geometry.
+@derive(Copy)
+pub struct LayoutMetrics {
+    pub pad_x: f32
+    pub pad_top: f32
+    pub pad_bottom: f32
+    pub gap_x: f32
+    pub gap_y: f32
+    pub toolbar_h: f32
+    pub usable_w: f32
+    pub unit_w: f32
+    pub half_unit: f32
+    pub mod_w: f32
+    pub wide_mod_w: f32
+    pub enter_w: f32
+    pub key_h: f32
+}
+
+pub fn layout_metrics(viewport_w: f32, viewport_h: f32, bottom_inset: f32) -> LayoutMetrics {
+    let pad_x: f32 = 6.0
+    let pad_top: f32 = 6.0
+    let pad_bottom: f32 = 8.0 + bottom_inset
+    let gap_x: f32 = 5.0
+    let gap_y: f32 = 7.0
+    let toolbar_h: f32 = 34.0
+    let usable_w = std.f32.max(viewport_w - pad_x * 2.0, 240.0)
+    let unit_w = (usable_w - gap_x * 9.0) / 10.0
+    let half_unit = unit_w * 0.5
+    let mod_w = unit_w * 1.45
+    let wide_mod_w = unit_w * 1.55
+    let enter_w = unit_w * 1.85
+    let avail_keys_h = viewport_h - pad_top - pad_bottom - toolbar_h - gap_y * 4.0
+    let key_h = std.f32.clamp(avail_keys_h / 4.0, 40.0, 56.0)
+    LayoutMetrics {
+        pad_x: pad_x
+        pad_top: pad_top
+        pad_bottom: pad_bottom
+        gap_x: gap_x
+        gap_y: gap_y
+        toolbar_h: toolbar_h
+        usable_w: usable_w
+        unit_w: unit_w
+        half_unit: half_unit
+        mod_w: mod_w
+        wide_mod_w: wide_mod_w
+        enter_w: enter_w
+        key_h: key_h
+    }
+}
+
+/// Returns `(cx, cy)` centers in logical dp for `'a'..'z'` indexed `0..25`.
+pub fn alpha_key_centers(m: LayoutMetrics) -> [Pt2; 26] {
+    let centers: [Pt2; 26] = [Pt2.new(0.0, 0.0); 26]
+
+    let row1_top = m.pad_top + m.toolbar_h + m.gap_y
+    let row1_y = row1_top + m.key_h * 0.5
+    let row1: [u8; 10] = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p']
+    for i in 0..10 {
+        let idx = (row1[i] - 'a').to_u64()
+        let x = m.pad_x + i.to_f32() * (m.unit_w + m.gap_x) + m.unit_w * 0.5
+        centers[idx] = Pt2.new(x, row1_y)
+    }
+
+    let row2_top = row1_top + m.key_h + m.gap_y
+    let row2_y = row2_top + m.key_h * 0.5
+    let row2: [u8; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l']
+    for i in 0..9 {
+        let idx = (row2[i] - 'a').to_u64()
+        let x = m.pad_x + m.half_unit + i.to_f32() * (m.unit_w + m.gap_x) + m.unit_w * 0.5
+        centers[idx] = Pt2.new(x, row2_y)
+    }
+
+    let row3_top = row2_top + m.key_h + m.gap_y
+    let row3_y = row3_top + m.key_h * 0.5
+    let r3_start_x = m.pad_x + m.mod_w + m.gap_x
+    let r3_key_w = std.f32.max((m.usable_w - m.mod_w * 2.0 - m.gap_x * 8.0) / 7.0, 1.0)
+    let row3: [u8; 7] = ['z', 'x', 'c', 'v', 'b', 'n', 'm']
+    for i in 0..7 {
+        let idx = (row3[i] - 'a').to_u64()
+        let x = r3_start_x + i.to_f32() * (r3_key_w + m.gap_x) + r3_key_w * 0.5
+        centers[idx] = Pt2.new(x, row3_y)
+    }
+
+    centers
+}
+
+/// True when `(x, y)` lies on one of the 26 Alpha letter keys (excluding Shift/Backspace/toolbar/row 4).
+pub fn point_in_alpha_letters(m: LayoutMetrics, x: f32, y: f32) -> bool {
+    let r1_top = m.pad_top + m.toolbar_h + m.gap_y
+    let r2_top = r1_top + m.key_h + m.gap_y
+    let r3_top = r2_top + m.key_h + m.gap_y
+    let r3_bot = r3_top + m.key_h
+    if y < r1_top || y > r3_bot { return false }
+    if x < m.pad_x || x > m.pad_x + m.usable_w { return false }
+    // On row 3, leave Shift and Backspace free for normal clicks.
+    if y >= r3_top {
+        let left_limit = m.pad_x + m.mod_w + m.gap_x * 0.5
+        let right_limit = m.pad_x + m.usable_w - m.mod_w - m.gap_x * 0.5
+        if x < left_limit || x > right_limit { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum SwipePhase {
+    Idle
+    PendingTap
+    Swiping
+    Fading
+}
+
+@derive(Copy)
+pub struct TrailPoint {
+    pub x: f32
+    pub y: f32
+    pub t_ns: u64
+}
+
+pub const SWIPE_START_DP: f32 = 18.0
+pub const TRAIL_MAX_POINTS: u64 = 256
+pub const TRAIL_FADE_NS: u64 = 220_000_000
+priv const TRAIL_MIN_STEP_SQ: f32 = 6.25
+
+pub struct SwipeState {
+    pub phase: SwipePhase = .Idle
+    pub points: Vec<TrailPoint> = []
+    pub start_x: f32 = 0.0
+    pub start_y: f32 = 0.0
+    pub now_ns: u64 = 0
+    pub fade_start_ns: u64 = 0
+}
+
+pub fn SwipeState.new() -> SwipeState {
+    SwipeState {}
+}
+
+pub fn SwipeState.clear(mut s: SwipeState) {
+    s.phase = .Idle
+    s.points.clear()
+    s.fade_start_ns = 0
+}
+
+pub fn SwipeState.begin_down(mut s: SwipeState, x: f32, y: f32, now_ns: u64) {
+    s.phase = .PendingTap
+    s.points.clear()
+    s.start_x = x
+    s.start_y = y
+    s.now_ns = now_ns
+    s.fade_start_ns = 0
+    s.points.push(TrailPoint { x: x, y: y, t_ns: now_ns })
+}
+
+/// Record a touch move; returns `true` on the exact transition from `PendingTap` -> `Swiping`.
+pub fn SwipeState.push_move(mut s: SwipeState, x: f32, y: f32, now_ns: u64) -> bool {
+    if s.phase != .PendingTap && s.phase != .Swiping { return false }
+    s.now_ns = now_ns
+    let dx = x - s.start_x
+    let dy = y - s.start_y
+    let transitioned = false
+    if s.phase == .PendingTap && (dx * dx + dy * dy) >= SWIPE_START_DP * SWIPE_START_DP {
+        s.phase = .Swiping
+        transitioned = true
+    }
+    let should_add = if s.points.is_empty() {
+        true
+    } else {
+        let last = s.points[s.points.len() - 1]
+        let lx = x - last.x
+        let ly = y - last.y
+        (lx * lx + ly * ly) >= TRAIL_MIN_STEP_SQ
+    }
+    if should_add && s.points.len() < TRAIL_MAX_POINTS {
+        s.points.push(TrailPoint { x: x, y: y, t_ns: now_ns })
+    }
+    transitioned
+}
+
+pub fn SwipeState.start_fade(mut s: SwipeState, now_ns: u64) {
+    s.now_ns = now_ns
+    s.fade_start_ns = now_ns
+    if s.points.len() >= 2 {
+        s.phase = .Fading
+    } else {
+        s.clear()
+    }
+}
+
+/// Advance fade animation on `EV_TICK`; returns `true` if redraw is needed.
+pub fn SwipeState.tick(mut s: SwipeState, now_ns: u64) -> bool {
+    s.now_ns = now_ns
+    if s.phase == .Swiping {
+        return true
+    }
+    if s.phase == .Fading {
+        if now_ns >= s.fade_start_ns && (now_ns - s.fade_start_ns) >= TRAIL_FADE_NS {
+            s.clear()
+            return true
+        }
+        return true
+    }
+    false
+}
+
+pub fn SwipeState.wants_frame(s: SwipeState) -> bool {
+    s.phase == .Swiping || s.phase == .Fading
+}
+
+pub fn SwipeState.visible_trail(s: SwipeState) -> bool {
+    (s.phase == .Swiping || s.phase == .Fading) && s.points.len() >= 2
+}
+
+/// Paint the tapering quadratic-Bezier swipe ribbon into a `ui.canvas.Ctx`.
+pub fn paint_swipe_trail(s: SwipeState, accent: ui.Color, mut c: ui.canvas.Ctx) {
+    if !s.visible_trail() { return }
+    let n = s.points.len()
+    if n < 2 { return }
+
+    let fade_env: f32 = if s.phase == .Fading {
+        let elapsed = if s.now_ns > s.fade_start_ns { s.now_ns - s.fade_start_ns } else { 0 }
+        let frac = elapsed.to_f32() / TRAIL_FADE_NS.to_f32()
+        std.f32.clamp(1.0 - frac, 0.0, 1.0)
+    } else {
+        1.0
+    }
+    if fade_env <= 0.01 { return }
+
+    // Only draw the recent tail (up to 40 points) so the ribbon stays responsive and clean.
+    let start_ix: u64 = if n > 40 { n - 40 } else { 0 }
+    let span = (n - 1 - start_ix).to_f32()
+    if span <= 0.0 { return }
+
+    c.set_overlay(true)
+    for i in (start_ix + 1)..n {
+        let p_prev = s.points[i - 1]
+        let p_cur = s.points[i]
+        let age_ns = if s.now_ns > p_cur.t_ns { s.now_ns - p_cur.t_ns } else { 0 }
+        if s.phase == .Swiping && age_ns >= TRAIL_FADE_NS { continue }
+
+        let age_alpha: f32 = if s.phase == .Swiping {
+            std.f32.clamp(1.0 - age_ns.to_f32() / TRAIL_FADE_NS.to_f32(), 0.0, 1.0)
+        } else {
+            1.0
+        }
+        let pos_t = (i - start_ix).to_f32() / span
+        let alpha = fade_env * age_alpha * (0.18 + 0.72 * pos_t)
+        if alpha <= 0.02 { continue }
+
+        let width = 2.0 + 5.5 * pos_t
+        let st = ui.canvas.StrokeStyle {
+            width: width
+            ink: accent.with_alpha(alpha)
+        }
+
+        let a = ui.canvas.Pt.new(p_prev.x, p_prev.y)
+        let b = ui.canvas.Pt.new(p_cur.x, p_cur.y)
+        if i > start_ix + 1 && i + 1 < n {
+            let p_next = s.points[i + 1]
+            let npt = ui.canvas.Pt.new(p_next.x, p_next.y)
+            let m0 = ui.canvas.Pt.mid(a, b)
+            let m1 = ui.canvas.Pt.mid(b, npt)
+            c.quad_bezier(m0, b, m1, st)
+        } else {
+            c.line(a, b, st)
+        }
+    }
+}

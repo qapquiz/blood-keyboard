@@ -13,6 +13,8 @@ extern int32_t blood_android_register_view(uint64_t java_vm);
 static JavaVM *g_kb_vm = NULL;
 static jclass g_bridge_cls = NULL;
 static jmethodID g_mid_commit = NULL;
+static jmethodID g_mid_commit_swipe = NULL;
+static jmethodID g_mid_replace_swipe = NULL;
 static jmethodID g_mid_delete = NULL;
 static jmethodID g_mid_enter = NULL;
 static jmethodID g_mid_switch_ime = NULL;
@@ -47,6 +49,21 @@ static void kb_clear_exc(JNIEnv *env, const char *where) {
     }
 }
 
+static void kb_call_bytes(jmethodID mid, const char *where, const uint8_t *ptr, size_t len) {
+    if (!g_bridge_cls || !mid || !ptr || len == 0) return;
+    bool attached = false;
+    JNIEnv *env = kb_get_env(&attached);
+    if (!env) return;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr) {
+        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)ptr);
+        (*env)->CallStaticVoidMethod(env, g_bridge_cls, mid, arr);
+        kb_clear_exc(env, where);
+        (*env)->DeleteLocalRef(env, arr);
+    }
+    kb_release_env(attached);
+}
+
 int32_t blood_keyboard_jni_init(uint64_t java_vm) {
     int32_t view_rc = blood_android_register_view(java_vm);
     if (view_rc < 0) return view_rc;
@@ -66,11 +83,13 @@ int32_t blood_keyboard_jni_init(uint64_t java_vm) {
     if (!global_cls) return JNI_ERR;
 
     jmethodID m_commit = (*env)->GetStaticMethodID(env, global_cls, "onCommitText", "([B)V");
+    jmethodID m_commit_swipe = (*env)->GetStaticMethodID(env, global_cls, "onCommitSwipedWord", "([B)V");
+    jmethodID m_replace_swipe = (*env)->GetStaticMethodID(env, global_cls, "onReplaceSwipedWord", "([B)V");
     jmethodID m_delete = (*env)->GetStaticMethodID(env, global_cls, "onDeleteBackward", "(I)V");
     jmethodID m_enter = (*env)->GetStaticMethodID(env, global_cls, "onEnter", "()V");
     jmethodID m_switch = (*env)->GetStaticMethodID(env, global_cls, "onSwitchIme", "()V");
     jmethodID m_haptic = (*env)->GetStaticMethodID(env, global_cls, "onHaptic", "()V");
-    if (!m_commit || !m_delete || !m_enter || !m_switch || !m_haptic) {
+    if (!m_commit || !m_commit_swipe || !m_replace_swipe || !m_delete || !m_enter || !m_switch || !m_haptic) {
         kb_clear_exc(env, "GetStaticMethodID");
         (*env)->DeleteGlobalRef(env, global_cls);
         return JNI_ERR;
@@ -79,6 +98,8 @@ int32_t blood_keyboard_jni_init(uint64_t java_vm) {
     g_kb_vm = vm;
     g_bridge_cls = global_cls;
     g_mid_commit = m_commit;
+    g_mid_commit_swipe = m_commit_swipe;
+    g_mid_replace_swipe = m_replace_swipe;
     g_mid_delete = m_delete;
     g_mid_enter = m_enter;
     g_mid_switch_ime = m_switch;
@@ -87,18 +108,15 @@ int32_t blood_keyboard_jni_init(uint64_t java_vm) {
 }
 
 void blood_ime_commit_text(const uint8_t *ptr, size_t len) {
-    if (!g_bridge_cls || !g_mid_commit || !ptr || len == 0) return;
-    bool attached = false;
-    JNIEnv *env = kb_get_env(&attached);
-    if (!env) return;
-    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
-    if (arr) {
-        (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)ptr);
-        (*env)->CallStaticVoidMethod(env, g_bridge_cls, g_mid_commit, arr);
-        kb_clear_exc(env, "onCommitText");
-        (*env)->DeleteLocalRef(env, arr);
-    }
-    kb_release_env(attached);
+    kb_call_bytes(g_mid_commit, "onCommitText", ptr, len);
+}
+
+void blood_ime_commit_swipe(const uint8_t *ptr, size_t len) {
+    kb_call_bytes(g_mid_commit_swipe, "onCommitSwipedWord", ptr, len);
+}
+
+void blood_ime_replace_swipe(const uint8_t *ptr, size_t len) {
+    kb_call_bytes(g_mid_replace_swipe, "onReplaceSwipedWord", ptr, len);
 }
 
 void blood_ime_delete_backward(int32_t count) {
@@ -142,9 +160,10 @@ void blood_ime_haptic(void) {
 }
 
 #else
-// Non-Android host stub so host checks/tests compile cleanly.
 int32_t blood_keyboard_jni_init(uint64_t java_vm) { (void)java_vm; return 0; }
 void blood_ime_commit_text(const uint8_t *ptr, size_t len) { (void)ptr; (void)len; }
+void blood_ime_commit_swipe(const uint8_t *ptr, size_t len) { (void)ptr; (void)len; }
+void blood_ime_replace_swipe(const uint8_t *ptr, size_t len) { (void)ptr; (void)len; }
 void blood_ime_delete_backward(int32_t count) { (void)count; }
 void blood_ime_enter(void) {}
 void blood_ime_switch_ime(void) {}

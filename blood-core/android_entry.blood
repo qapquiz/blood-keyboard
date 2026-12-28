@@ -3,6 +3,8 @@ namespace blood_keyboard
 extern service AndroidBridge {
     fn jni_init(vm: u64) -> i32 = "blood_keyboard_jni_init"
     fn commit_text(bytes: [u8]) = "blood_ime_commit_text"
+    fn commit_swipe(bytes: [u8]) = "blood_ime_commit_swipe"
+    fn replace_swipe(bytes: [u8]) = "blood_ime_replace_swipe"
     fn delete_backward(count: i32) = "blood_ime_delete_backward"
     fn enter() = "blood_ime_enter"
     fn switch_ime() = "blood_ime_switch_ime"
@@ -21,6 +23,14 @@ priv fn flush_actions(mut kb: Keyboard) needs { AndroidBridge } {
             .CommitText { text } => {
                 let bytes = std.bytes.of_str(text)
                 AndroidBridge.commit_text(bytes.view_of())
+            }
+            .CommitSwipedWord { text } => {
+                let bytes = std.bytes.of_str(text)
+                AndroidBridge.commit_swipe(bytes.view_of())
+            }
+            .ReplaceSwipedWord { text } => {
+                let bytes = std.bytes.of_str(text)
+                AndroidBridge.replace_swipe(bytes.view_of())
             }
             .DeleteBackward { count } => AndroidBridge.delete_backward(count)
             .Enter => AndroidBridge.enter()
@@ -68,7 +78,7 @@ pub fn android_event(
     let key = std.hot.box_key<Session>()
     let .Claimed(pair) = std.hot.try_box_lease(handle, key) else { return 0 }
     let (lease, session) = pair
-    let req: u32 = 0
+    let extra_flags: u32 = 0
 
     let pref: ui.MotionPref = if reduce_motion { .Instant } else { .Full }
     session.surface.inner.window.prefer(pref)
@@ -87,9 +97,67 @@ pub fn android_event(
         }
     } else if kind == ui.android.EV_TEXT_SCALE || kind == ui.android.EV_IME || kind == ui.android.EV_PINCH {
         // Ignored by the IME surface itself.
+    } else if kind == ui.engine.EV_DOWN {
+        let x = a.to_f32() / 16.0
+        let y = b.to_f32() / 16.0
+        let m = session.kb.metrics()
+        if session.kb.layer == .Alpha && point_in_alpha_letters(m, x, y) {
+            session.kb.swipe.begin_down(x, y, now_ns)
+            extra_flags = extra_flags | ui.android.REQ_CAPTURE
+        } else {
+            session.kb.swipe.clear()
+        }
+        let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+        ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+        flush_actions(mut session.kb)
+    } else if kind == ui.engine.EV_MOVE {
+        if session.kb.swipe.phase == .PendingTap || session.kb.swipe.phase == .Swiping {
+            let x = a.to_f32() / 16.0
+            let y = b.to_f32() / 16.0
+            let started = session.kb.swipe.push_move(x, y, now_ns)
+            if started {
+                ui.android.cancel(mut session.surface.inner.window)
+            }
+            if session.kb.swipe.phase == .Swiping {
+                session.surface.inner.window.invalidate()
+            } else {
+                let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+                ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+                flush_actions(mut session.kb)
+            }
+        } else {
+            let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+            ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+            flush_actions(mut session.kb)
+        }
+    } else if kind == ui.engine.EV_UP {
+        if session.kb.swipe.phase == .Swiping {
+            let x = a.to_f32() / 16.0
+            let y = b.to_f32() / 16.0
+            let _ = session.kb.swipe.push_move(x, y, now_ns)
+            let _ = session.kb.finish_swipe(now_ns)
+            flush_actions(mut session.kb)
+            session.surface.inner.window.invalidate()
+        } else {
+            session.kb.swipe.clear()
+            let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+            ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+            flush_actions(mut session.kb)
+        }
+    } else if kind == ui.engine.EV_BLUR {
+        if session.kb.swipe.phase == .PendingTap || session.kb.swipe.phase == .Swiping {
+            session.kb.swipe.clear()
+            session.surface.inner.window.invalidate()
+        }
+        let ev = ui.engine.HostEvent { kind: kind, mods: mods, a: a, b: b, t_ns: now_ns }
+        ui.android.route(mut session.surface.inner.window, mut session.kb, ev)
+        flush_actions(mut session.kb)
     } else {
         if kind == ui.engine.EV_RESIZE {
             session.kb.set_viewport(a.to_f32() / 16.0, b.to_f32() / 16.0)
+        }
+        if kind == ui.engine.EV_TICK && session.kb.swipe.tick(now_ns) {
+            session.surface.inner.window.invalidate()
         }
         let ev = ui.engine.HostEvent {
             kind: kind
@@ -106,9 +174,12 @@ pub fn android_event(
         }
     }
 
+    if session.kb.swipe.wants_frame() {
+        extra_flags = extra_flags | ui.android.REQ_WANTS_FRAME
+    }
     let dirty = session.kb.dirty
     session.kb.dirty = false
-    req = session.surface.requests(0, dirty)
+    let req = session.surface.requests(0, dirty) | extra_flags
     std.hot.box_restore(move lease, move session)
     req
 }

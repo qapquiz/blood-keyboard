@@ -1,0 +1,246 @@
+namespace blood_keyboard
+
+priv const SAMPLE_N: u64 = 32
+priv const MAX_NEAR_KEYS: u64 = 4
+priv const MAX_WORD_CHARS: u64 = 24
+
+@derive(Copy)
+priv struct NearKey {
+    priv key: u8
+    priv dist: f32
+}
+
+@derive(Copy)
+priv struct ScoredWord {
+    priv entry: WordEntry
+    priv score: f32
+    priv valid: bool
+}
+
+/// Resample polyline `pts[0..count]` into `SAMPLE_N` evenly spaced points; returns total arc length.
+pub fn resample_points(pts: [Pt2], mut out: [Pt2; 32]) -> f32 {
+    let n = pts.len()
+    if n == 0 { return 0.0 }
+    if n == 1 {
+        for i in 0..SAMPLE_N { out[i] = pts[0] }
+        return 0.0
+    }
+
+    let total_len: f32 = 0.0
+    for i in 1..n {
+        total_len = total_len + Pt2.dist(pts[i - 1], pts[i])
+    }
+    if total_len <= 0.001 {
+        for i in 0..SAMPLE_N { out[i] = pts[0] }
+        return 0.0
+    }
+
+    out[0] = pts[0]
+    let step = total_len / (SAMPLE_N - 1).to_f32()
+    let seg_i: u64 = 1
+    let seg_start_d: f32 = 0.0
+    let seg_len = Pt2.dist(pts[0], pts[1])
+
+    for s in 1..(SAMPLE_N - 1) {
+        let target = step * s.to_f32()
+        while seg_i + 1 < n && seg_start_d + seg_len < target {
+            seg_start_d = seg_start_d + seg_len
+            seg_i += 1
+            seg_len = Pt2.dist(pts[seg_i - 1], pts[seg_i])
+        }
+        let t: f32 = if seg_len > 0.0001 {
+            std.f32.clamp((target - seg_start_d) / seg_len, 0.0, 1.0)
+        } else {
+            0.0
+        }
+        let a = pts[seg_i - 1]
+        let b = pts[seg_i]
+        out[s] = Pt2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+    }
+    out[SAMPLE_N - 1] = pts[n - 1]
+    total_len
+}
+
+/// Translate to centroid and scale by bounding-box max extent (SHARK² shape channel).
+pub fn normalize_points(src: [Pt2; 32], mut out: [Pt2; 32]) {
+    let min_x = src[0].x
+    let max_x = src[0].x
+    let min_y = src[0].y
+    let max_y = src[0].y
+    let sum_x: f32 = 0.0
+    let sum_y: f32 = 0.0
+    for i in 0..SAMPLE_N {
+        let p = src[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        sum_x = sum_x + p.x
+        sum_y = sum_y + p.y
+    }
+    let cx = sum_x / SAMPLE_N.to_f32()
+    let cy = sum_y / SAMPLE_N.to_f32()
+    let scale = std.f32.max(std.f32.max(max_x - min_x, max_y - min_y), 1.0)
+    let inv = 1.0 / scale
+    for i in 0..SAMPLE_N {
+        out[i] = Pt2.new((src[i].x - cx) * inv, (src[i].y - cy) * inv)
+    }
+}
+
+priv fn nearest_keys(centers: [Pt2; 26], pt: Pt2, max_dist: f32, mut out: [NearKey; 4]) -> u64 {
+    let count: u64 = 0
+    for k in 0..26 {
+        let d = Pt2.dist(pt, centers[k])
+        if d > max_dist { continue }
+        let nk = NearKey { key: k.to_u8(), dist: d }
+        if count < MAX_NEAR_KEYS {
+            out[count] = nk
+            count += 1
+        } else if d < out[MAX_NEAR_KEYS - 1].dist {
+            out[MAX_NEAR_KEYS - 1] = nk
+        } else {
+            continue
+        }
+        // Keep sorted ascending by distance (insertion step on 4 elements).
+        let j = count - 1
+        while j > 0 && out[j].dist < out[j - 1].dist {
+            let tmp = out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j -= 1
+        }
+    }
+    count
+}
+
+priv fn insert_top3(mut top: [ScoredWord; 3], cand: ScoredWord) {
+    if !cand.valid { return }
+    if top[2].valid && cand.score >= top[2].score { return }
+    top[2] = cand
+    let j: u64 = 2
+    while j > 0 {
+        if !top[j - 1].valid || top[j].score < top[j - 1].score {
+            let tmp = top[j - 1]
+            top[j - 1] = top[j]
+            top[j] = tmp
+            j -= 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn apply_shift_case(move word: str, shift: ShiftState) -> str {
+    if shift == .Off { return word }
+    let bytes = std.bytes.of_str(word)
+    let b = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let up = (shift == .Locked || (shift == .Once && i == 0)) && c >= 'a' && c <= 'z'
+        b.push_byte(if up { c - 32u8 } else { c })
+    }
+    b.to_str() catch { std.Malformed { .. } => word }
+}
+
+/// Decode a raw swipe path into up to 3 frequency- and geometry-ranked English words (SHARK²).
+pub fn decode_swipe(
+    dict: Dictionary,
+    centers: [Pt2; 26],
+    unit_w: f32,
+    raw_points: [TrailPoint],
+    shift: ShiftState,
+) -> Vec<str> {
+    if raw_points.len() < 2 || dict.word_count == 0 { return [] }
+
+    let pts = Vec.with_capacity<Pt2>(raw_points.len())
+    for i in 0..raw_points.len() {
+        pts.push(Pt2.new(raw_points[i].x, raw_points[i].y))
+    }
+
+    let swipe_loc: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
+    let swipe_shape: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
+    let swipe_len = resample_points(pts.view_of(), mut swipe_loc)
+    if swipe_len < SWIPE_START_DP * 0.5 { return [] }
+    normalize_points(swipe_loc, mut swipe_shape)
+
+    let inv_unit = 1.0 / std.f32.max(unit_w, 1.0)
+    let max_endpoint_dist = std.f32.max(unit_w * 2.1, 48.0)
+
+    let start_keys: [NearKey; 4] = [NearKey { key: 0, dist: 0.0 }; 4]
+    let end_keys: [NearKey; 4] = [NearKey { key: 0, dist: 0.0 }; 4]
+    let s_count = nearest_keys(centers, swipe_loc[0], max_endpoint_dist, mut start_keys)
+    let e_count = nearest_keys(centers, swipe_loc[SAMPLE_N - 1], max_endpoint_dist, mut end_keys)
+    if s_count == 0 || e_count == 0 { return [] }
+
+    let empty_entry = WordEntry { start: 0, len: 0, rank: 0 }
+    let top: [ScoredWord; 3] = [ScoredWord { entry: empty_entry, score: 1_000_000.0, valid: false }; 3]
+
+    let word_pts: [Pt2; 24] = [Pt2.new(0.0, 0.0); 24]
+    let tmpl_loc: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
+    let tmpl_shape: [Pt2; 32] = [Pt2.new(0.0, 0.0); 32]
+
+    let blob = dict.blob.view_of()
+
+    for si in 0..s_count {
+        let sk = start_keys[si]
+        for ei in 0..e_count {
+            let ek = end_keys[ei]
+            let bucket = dict.buckets[sk.key.to_u64() * 26 + ek.key.to_u64()].view_of()
+            let end_bonus = (sk.dist + ek.dist) * inv_unit * 0.25
+
+            for bi in 0..bucket.len() {
+                let entry = bucket[bi]
+                let wstart = entry.start.to_u64()
+                let wlen = entry.len.to_u64()
+                if wlen < 2 || wlen > MAX_WORD_CHARS || wstart + wlen > blob.len() { continue }
+
+                // Collapse consecutive duplicate letters (fingers don't re-enter the same key).
+                let k_len: u64 = 0
+                let prev_ch: u8 = 0
+                for ci in 0..wlen {
+                    let ch = blob[wstart + ci]
+                    if ci > 0 && ch == prev_ch { continue }
+                    prev_ch = ch
+                    word_pts[k_len] = centers[(ch - 'a').to_u64()]
+                    k_len += 1
+                }
+                if k_len < 2 { continue }
+
+                // Quick arc-length pre-filter before full 32-point scoring.
+                let ideal_len: f32 = 0.0
+                for ki in 1..k_len {
+                    ideal_len = ideal_len + Pt2.dist(word_pts[ki - 1], word_pts[ki])
+                }
+                if ideal_len < swipe_len * 0.35 || ideal_len > swipe_len * 2.5 { continue }
+
+                let _ = resample_points(word_pts[0..k_len], mut tmpl_loc)
+                normalize_points(tmpl_loc, mut tmpl_shape)
+
+                let loc_sum: f32 = 0.0
+                let shape_sum: f32 = 0.0
+                for pi in 0..SAMPLE_N {
+                    loc_sum = loc_sum + Pt2.dist(swipe_loc[pi], tmpl_loc[pi]) * inv_unit
+                    shape_sum = shape_sum + Pt2.dist(swipe_shape[pi], tmpl_shape[pi])
+                }
+                let loc_err = loc_sum / SAMPLE_N.to_f32()
+                let shape_err = shape_sum / SAMPLE_N.to_f32()
+
+                // Frequency prior: gentle log-rank penalty so common words win close ties.
+                let freq_pen = 0.042 * std.f32.log1p(entry.rank.to_f32())
+                let score = loc_err * 0.65 + shape_err * 1.45 + end_bonus + freq_pen
+
+                insert_top3(mut top, ScoredWord { entry: entry, score: score, valid: true })
+            }
+        }
+    }
+
+    let results = Vec.with_capacity<str>(3)
+    for i in 0..3 {
+        if top[i].valid {
+            if dict.word_str(top[i].entry) is .Some(w) && !w.is_empty() {
+                results.push(apply_shift_case(move w, shift))
+            }
+        }
+    }
+    results
+}

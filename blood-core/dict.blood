@@ -1,0 +1,268 @@
+namespace blood_keyboard
+
+/// Compact entry inside one `(first_letter, last_letter)` dictionary bucket.
+@derive(Copy, Eq)
+pub struct WordEntry {
+    pub start: u32
+    pub len: u16
+    pub rank: u16
+}
+
+/// Frequency-ranked English dictionary bucketed by `(first_letter, last_letter)` (`26 * 26 = 676`).
+pub struct Dictionary {
+    pub blob: Vec<u8> = []
+    pub buckets: Vec<Vec<WordEntry>> = []
+    pub word_count: u64 = 0
+}
+
+priv fn empty_buckets() -> Vec<Vec<WordEntry>> {
+    let out = Vec.with_capacity<Vec<WordEntry>>(676)
+    for _ in 0..676 {
+        out.push([])
+    }
+    out
+}
+
+pub fn Dictionary.empty() -> Dictionary {
+    Dictionary {
+        blob: []
+        buckets: empty_buckets()
+        word_count: 0
+    }
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+/// Parse newline-separated lowercase words sorted by descending frequency (line index = rank).
+pub fn Dictionary.from_lines(raw: [u8]) -> Dictionary {
+    let d = Dictionary {
+        blob: Vec.with_capacity<u8>(raw.len())
+        buckets: empty_buckets()
+        word_count: 0
+    }
+    let n = raw.len()
+    let pos: u64 = 0
+    let rank: u64 = 0
+    while pos < n {
+        let start = pos
+        while pos < n && raw[pos] != '\n' && raw[pos] != '\r' {
+            pos += 1
+        }
+        let end = pos
+        while pos < n && (raw[pos] == '\n' || raw[pos] == '\r') {
+            pos += 1
+        }
+        let wlen = end - start
+        if wlen >= 2 && wlen <= 24 {
+            let ok = for k in start..end {
+                if !is_lower_ascii(raw[k]) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                let first = (raw[start] - 'a').to_u64()
+                let last = (raw[end - 1] - 'a').to_u64()
+                let bucket_ix = first * 26 + last
+                let blob_start = d.blob.len().to_u32()
+                for k in start..end {
+                    d.blob.push(raw[k])
+                }
+                let clamped_rank: u16 = if rank > 65535 { 65535u16 } else { rank.to_u16() }
+                d.buckets[bucket_ix].push(WordEntry {
+                    start: blob_start
+                    len: wlen.to_u16()
+                    rank: clamped_rank
+                })
+                d.word_count += 1
+            }
+        }
+        if wlen >= 1 {
+            rank += 1
+        }
+    }
+    d
+}
+
+/// Inflate a zlib-compressed frequency wordlist (`en_words.zlib`) into a bucketed `Dictionary`.
+pub fn Dictionary.from_zlib(compressed: [u8]) -> Dictionary fails { std.compress.deflate.Error } {
+    let opts = std.compress.deflate.Options {
+        max_out: 2_000_000
+        max_blocks: 65_536
+        size_hint: 524_288
+    }
+    let raw = std.compress.deflate.inflate_zlib(compressed, opts)?
+    Dictionary.from_lines(raw.view_of())
+}
+
+/// Extract the UTF-8 string for a `WordEntry` (ASCII lowercase).
+pub fn Dictionary.word_str(d: Dictionary, entry: WordEntry) -> Option<str> {
+    let start = entry.start.to_u64()
+    let end = start + entry.len.to_u64()
+    if end > d.blob.len() { return .None }
+    let slice = d.blob.view_of()[start..end]
+    (try std.text.from_utf8_slice(slice)).ok()
+}
+
+/// Built-in core lexicon used before Android loads the 50k APK asset and in unit tests.
+pub fn Dictionary.fallback() -> Dictionary {
+    let seed = """
+the
+you
+to
+and
+that
+of
+is
+in
+what
+we
+me
+this
+he
+for
+my
+on
+have
+your
+do
+was
+no
+not
+be
+are
+know
+can
+with
+but
+all
+so
+just
+like
+if
+here
+get
+out
+go
+up
+about
+one
+time
+good
+hello
+world
+blood
+keyboard
+swipe
+android
+quick
+brown
+fox
+jumps
+over
+lazy
+dog
+type
+typing
+text
+send
+search
+message
+phone
+test
+work
+working
+great
+awesome
+thanks
+please
+yes
+yeah
+okay
+cool
+nice
+love
+happy
+today
+tomorrow
+night
+morning
+home
+going
+want
+need
+think
+make
+take
+come
+see
+look
+back
+from
+they
+them
+their
+there
+where
+when
+how
+why
+who
+will
+would
+could
+should
+been
+being
+more
+very
+much
+really
+some
+any
+many
+also
+still
+right
+left
+down
+well
+then
+than
+now
+new
+first
+last
+long
+little
+own
+other
+old
+big
+high
+small
+next
+again
+always
+never
+maybe
+sure
+sorry
+help
+open
+close
+start
+stop
+play
+read
+write
+code
+build
+app
+"""
+    let bytes = std.bytes.of_str(seed)
+    Dictionary.from_lines(bytes.view_of())
+}

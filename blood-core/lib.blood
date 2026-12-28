@@ -12,6 +12,9 @@ pub const EV_CODE_THEME: i32 = 2
 /// Payload: 4-byte little-endian `u32` in 1/16 dp.
 pub const EV_CODE_INSETS: i32 = 3
 
+/// External event code carrying zlib-compressed English frequency wordlist (`en_words.zlib`).
+pub const EV_CODE_DICT: i32 = 4
+
 @derive(Copy, Eq, Show)
 pub enum Layer {
     Alpha
@@ -62,6 +65,8 @@ pub fn ActionKind.label(a: ActionKind) -> str {
 @derive(Eq, Show)
 pub enum ImeAction {
     CommitText { text: str }
+    CommitSwipedWord { text: str }
+    ReplaceSwipedWord { text: str }
     DeleteBackward { count: i32 }
     Enter
     SwitchIme
@@ -72,6 +77,7 @@ pub enum ImeAction {
 pub enum KeyMsg {
     Char { ch: u32 }
     Text { slot: u8 }
+    PickSuggestion { index: u8 }
     Shift
     Backspace
     Space
@@ -140,10 +146,18 @@ pub struct Keyboard {
     pub has_host_inset: bool = false
     pub dirty: bool = false
     pub outbox: Vec<ImeAction> = []
+    pub swipe: SwipeState = SwipeState.new()
+    pub dict: Dictionary = Dictionary.fallback()
+    pub suggestions: Vec<str> = []
+    pub active_suggestion: u8 = 0
 }
 
 pub fn Keyboard.new() -> Keyboard {
     Keyboard {}
+}
+
+pub fn Keyboard.metrics(k: Keyboard) -> LayoutMetrics {
+    layout_metrics(k.viewport_w, k.viewport_h, k.bottom_inset)
 }
 
 pub fn Keyboard.take_actions(mut k: Keyboard) -> Vec<ImeAction> {
@@ -159,6 +173,27 @@ pub fn Keyboard.set_bottom_inset(mut k: Keyboard, bottom: f32) -> bool {
     let clean = if std.f32.is_finite(bottom) && bottom > 0.0 { bottom } else { 0.0 }
     if k.bottom_inset == clean { return false }
     k.bottom_inset = clean
+    true
+}
+
+/// Finalize a swipe gesture on finger lift, decode candidates, and enqueue top-1 commit.
+pub fn Keyboard.finish_swipe(mut k: Keyboard, now_ns: u64) -> bool {
+    let m = k.metrics()
+    let centers = alpha_key_centers(m)
+    let cands = decode_swipe(k.dict, centers, m.unit_w, k.swipe.points.view_of(), k.shift)
+    k.swipe.start_fade(now_ns)
+    if cands.is_empty() {
+        return true
+    }
+    let best = cands[0].clone()
+    k.suggestions = move cands
+    k.active_suggestion = 0
+    k.outbox.push(.Haptic)
+    k.outbox.push(.CommitSwipedWord { text: move best })
+    if k.layer == .Alpha && k.shift == .Once {
+        k.shift = .Off
+        k.dirty = true
+    }
     true
 }
 
@@ -188,6 +223,10 @@ pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
                 changed = true
             }
         }
+        if !k.suggestions.is_empty() {
+            k.suggestions.clear()
+            changed = true
+        }
         return changed
     }
     if code == EV_CODE_THEME && data.len() >= 1 {
@@ -202,6 +241,12 @@ pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
         k.has_host_inset = true
         let bottom_dp = std.bytes.load_u32_le(data, 0).to_f32() / 16.0
         return k.set_bottom_inset(bottom_dp)
+    }
+    if code == EV_CODE_DICT && !data.is_empty() {
+        if (try Dictionary.from_zlib(data)).ok() is .Some(loaded) && loaded.word_count > 0 {
+            k.dict = move loaded
+        }
+        return false
     }
     false
 }
@@ -337,21 +382,7 @@ priv fn draw_char_row(
 impl ui.App<KeyMsg> for Keyboard {
     fn draw(k: Keyboard, mut v: ui.View<KeyMsg>) {
         let p = palette(k.dark_mode)
-        let pad_x: f32 = 6.0
-        let gap_x: f32 = 5.0
-        let gap_y: f32 = 7.0
-        let usable_w = std.num.max<f32>(k.viewport_w - pad_x * 2.0, 240.0)
-        let unit_w = (usable_w - gap_x * 9.0) / 10.0
-        let half_unit = unit_w * 0.5
-        let mod_w = unit_w * 1.45
-        let wide_mod_w = unit_w * 1.55
-        let enter_w = unit_w * 1.85
-
-        let toolbar_h: f32 = 34.0
-        let pad_top: f32 = 6.0
-        let pad_bottom: f32 = 8.0 + k.bottom_inset
-        let avail_keys_h = k.viewport_h - pad_top - pad_bottom - toolbar_h - gap_y * 4.0
-        let key_h = std.num.clamp<f32>(avail_keys_h / 4.0, 40.0, 56.0)
+        let m = k.metrics()
 
         let root_style = v.style(ui.Style { bg: .Some(p.surface) })
         let key_style = v.style(ui.Style {
@@ -439,6 +470,26 @@ impl ui.App<KeyMsg> for Keyboard {
             text_align: .Some(.Center)
             text_trim: .Cap
         })
+        let cand_active_style = v.style(ui.Style {
+            bg: .Some(p.shift_once_bg)
+            pressed_bg: .Some(p.accent_pressed)
+            color: .Some(p.key_fg)
+            border_w: 1.0
+            border: .Some(p.accent_bg)
+            radius: 14.0
+            font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center)
+            text_align: .Some(.Center)
+            text_trim: .Cap
+        })
+        let cand_alt_style = v.style(ui.Style {
+            bg: .Some(p.chip_bg)
+            pressed_bg: .Some(p.chip_pressed)
+            color: .Some(p.key_fg)
+            radius: 14.0
+            font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center)
+            text_align: .Some(.Center)
+            text_trim: .Cap
+        })
 
         let upper = k.layer == .Alpha && k.shift != .Off
         let shift_label = match k.shift {
@@ -447,87 +498,107 @@ impl ui.App<KeyMsg> for Keyboard {
         }
         let theme_label = if k.dark_mode { "Light" } else { "Dark" }
 
-        v.col(
-            "kb_root",
-            ui.Box {
-                w: .Fill
-                h: .Fill
-                gap: gap_y
-                style: root_style
-                pad: ui.Insets { left: pad_x, top: pad_top, right: pad_x, bottom: pad_bottom, specified: true }
-            },
-        ) { mut v =>
-            // Top utility bar: IME switch + quick symbols + theme toggle
-            v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(toolbar_h), gap: 6.0, align: .Center }) { mut v =>
-                v.button_box("tb_ime", "IME", .Fixed(50.0), .Fixed(28.0), chip_style, .SwitchIme)
-                v.button_box("tb_0", "-", .Fill, .Fixed(28.0), chip_style, .Text { slot: 0 })
-                v.button_box("tb_1", "_", .Fill, .Fixed(28.0), chip_style, .Text { slot: 1 })
-                v.button_box("tb_2", "/", .Fill, .Fixed(28.0), chip_style, .Text { slot: 2 })
-                v.button_box("tb_3", "@", .Fill, .Fixed(28.0), chip_style, .Text { slot: 3 })
-                v.button_box("tb_4", ".com", .Fixed(54.0), .Fixed(28.0), chip_style, .Text { slot: 4 })
-                v.button_box("tb_theme", theme_label, .Fixed(54.0), .Fixed(28.0), chip_style, .ToggleTheme)
+        v.stack("kb_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col(
+                "kb_root",
+                ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    gap: m.gap_y
+                    style: root_style
+                    pad: ui.Insets { left: m.pad_x, top: m.pad_top, right: m.pad_x, bottom: m.pad_bottom, specified: true }
+                },
+            ) { mut v =>
+                // Top bar: swipe candidates when present, otherwise quick symbols
+                v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(m.toolbar_h), gap: 6.0, align: .Center }) { mut v =>
+                    v.button_box("tb_ime", "IME", .Fixed(50.0), .Fixed(28.0), chip_style, .SwitchIme)
+                    if !k.suggestions.is_empty() {
+                        for i in 0..k.suggestions.len() {
+                            let st = if i.to_u8() == k.active_suggestion { cand_active_style } else { cand_alt_style }
+                            v.button_box("cand:$i", k.suggestions[i], .Fill, .Fixed(28.0), st, .PickSuggestion { index: i.to_u8() })
+                        }
+                    } else {
+                        v.button_box("tb_0", "-", .Fill, .Fixed(28.0), chip_style, .Text { slot: 0 })
+                        v.button_box("tb_1", "_", .Fill, .Fixed(28.0), chip_style, .Text { slot: 1 })
+                        v.button_box("tb_2", "/", .Fill, .Fixed(28.0), chip_style, .Text { slot: 2 })
+                        v.button_box("tb_3", "@", .Fill, .Fixed(28.0), chip_style, .Text { slot: 3 })
+                        v.button_box("tb_4", ".com", .Fixed(54.0), .Fixed(28.0), chip_style, .Text { slot: 4 })
+                    }
+                    v.button_box("tb_theme", theme_label, .Fixed(54.0), .Fixed(28.0), chip_style, .ToggleTheme)
+                }
+
+                // Rows 1..3 depend on active layer
+                match k.layer {
+                    .Alpha => {
+                        let row1: [u32; 10] = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p']
+                        let row2: [u32; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l']
+                        let row3: [u32; 7] = ['z', 'x', 'c', 'v', 'b', 'n', 'm']
+                        draw_char_row(mut v, "a1", row1, upper, 0.0, m.key_h, m.gap_x, key_style)
+                        draw_char_row(mut v, "a2", row2, upper, m.half_unit, m.key_h, m.gap_x, key_style)
+                        v.row("a3", ui.Box { w: .Fill, h: .Fixed(m.key_h), gap: m.gap_x }) { mut v =>
+                            v.button_box("shift", shift_label, .Fixed(m.mod_w), .Fill, shift_style, .Shift)
+                            for i in 0..row3.len() {
+                                draw_char_key(mut v, "a3:$i", row3[i], upper, .Fill, .Fill, key_style)
+                            }
+                            v.button_box("bksp", "⌫", .Fixed(m.mod_w), .Fill, icon_mod_style, .Backspace)
+                        }
+                    }
+                    .Symbols => {
+                        let row1: [u32; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']
+                        let row2: [u32; 10] = ['@', '#', '$', '_', '&', '-', '+', '(', ')', '/']
+                        let row3: [u32; 7] = ['*', '"', '\'', ':', ';', '!', '?']
+                        draw_char_row(mut v, "s1", row1, false, 0.0, m.key_h, m.gap_x, key_style)
+                        draw_char_row(mut v, "s2", row2, false, 0.0, m.key_h, m.gap_x, key_style)
+                        v.row("s3", ui.Box { w: .Fill, h: .Fixed(m.key_h), gap: m.gap_x }) { mut v =>
+                            v.button_box("to_s2", "=\\<", .Fixed(m.mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols2 })
+                            for i in 0..row3.len() {
+                                draw_char_key(mut v, "s3:$i", row3[i], false, .Fill, .Fill, key_style)
+                            }
+                            v.button_box("bksp", "⌫", .Fixed(m.mod_w), .Fill, icon_mod_style, .Backspace)
+                        }
+                    }
+                    .Symbols2 => {
+                        let row1: [u32; 10] = ['~', '`', '|', 0x2022u32, 0x221Au32, 0x03C0u32, 0x00F7u32, 0x00D7u32, 0x00A7u32, 0x0394u32]
+                        let row2: [u32; 10] = [0x00A3u32, 0x00A2u32, 0x20ACu32, 0x00A5u32, '^', 0x00B0u32, '=', '{', '}', '\\']
+                        let row3: [u32; 7] = ['%', 0x00A9u32, 0x00AEu32, 0x2122u32, 0x2713u32, '[', ']']
+                        draw_char_row(mut v, "e1", row1, false, 0.0, m.key_h, m.gap_x, key_style)
+                        draw_char_row(mut v, "e2", row2, false, 0.0, m.key_h, m.gap_x, key_style)
+                        v.row("e3", ui.Box { w: .Fill, h: .Fixed(m.key_h), gap: m.gap_x }) { mut v =>
+                            v.button_box("to_s1", "?123", .Fixed(m.mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
+                            for i in 0..row3.len() {
+                                draw_char_key(mut v, "e3:$i", row3[i], false, .Fill, .Fill, key_style)
+                            }
+                            v.button_box("bksp", "⌫", .Fixed(m.mod_w), .Fill, icon_mod_style, .Backspace)
+                        }
+                    }
+                }
+
+                // Row 4: Layer toggle, comma/lt, Spacebar, period/gt, Action/Enter
+                v.row("r4", ui.Box { w: .Fill, h: .Fixed(m.key_h), gap: m.gap_x }) { mut v =>
+                    if k.layer == .Alpha {
+                        v.button_box("layer", "?123", .Fixed(m.wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
+                        draw_char_key(mut v, "comma", ',', false, .Fixed(m.unit_w), .Fill, mod_style)
+                    } else {
+                        v.button_box("layer", "ABC", .Fixed(m.wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Alpha })
+                        let left_punct: u32 = if k.layer == .Symbols2 { '<' } else { ',' }
+                        draw_char_key(mut v, "comma", left_punct, false, .Fixed(m.unit_w), .Fill, mod_style)
+                    }
+                    v.button_box("space", "Blood Keyboard", .Fill, .Fill, space_style, .Space)
+                    let right_punct: u32 = if k.layer == .Symbols2 { '>' } else { '.' }
+                    draw_char_key(mut v, "dot", right_punct, false, .Fixed(m.unit_w), .Fill, mod_style)
+                    v.button_box("enter", k.action.label(), .Fixed(m.enter_w), .Fill, accent_style, .Enter)
+                }
             }
 
-            // Rows 1..3 depend on active layer
-            match k.layer {
-                .Alpha => {
-                    let row1: [u32; 10] = ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p']
-                    let row2: [u32; 9] = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l']
-                    let row3: [u32; 7] = ['z', 'x', 'c', 'v', 'b', 'n', 'm']
-                    draw_char_row(mut v, "a1", row1, upper, 0.0, key_h, gap_x, key_style)
-                    draw_char_row(mut v, "a2", row2, upper, half_unit, key_h, gap_x, key_style)
-                    v.row("a3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
-                        v.button_box("shift", shift_label, .Fixed(mod_w), .Fill, shift_style, .Shift)
-                        for i in 0..row3.len() {
-                            draw_char_key(mut v, "a3:$i", row3[i], upper, .Fill, .Fill, key_style)
-                        }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
-                    }
+            if k.swipe.visible_trail() {
+                let trail_style = v.style(ui.Style { overlay: true, blocks_input: false })
+                v.canvas_static_styled(
+                    "swipe_trail",
+                    ui.Size { w: k.viewport_w, h: k.viewport_h },
+                    trail_style,
+                ) { mut c =>
+                    paint_swipe_trail(k.swipe, p.accent_bg, mut c)
                 }
-                .Symbols => {
-                    let row1: [u32; 10] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0']
-                    let row2: [u32; 10] = ['@', '#', '$', '_', '&', '-', '+', '(', ')', '/']
-                    let row3: [u32; 7] = ['*', '"', '\'', ':', ';', '!', '?']
-                    draw_char_row(mut v, "s1", row1, false, 0.0, key_h, gap_x, key_style)
-                    draw_char_row(mut v, "s2", row2, false, 0.0, key_h, gap_x, key_style)
-                    v.row("s3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
-                        v.button_box("to_s2", "=\\<", .Fixed(mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols2 })
-                        for i in 0..row3.len() {
-                            draw_char_key(mut v, "s3:$i", row3[i], false, .Fill, .Fill, key_style)
-                        }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
-                    }
-                }
-                .Symbols2 => {
-                    let row1: [u32; 10] = ['~', '`', '|', 0x2022u32, 0x221Au32, 0x03C0u32, 0x00F7u32, 0x00D7u32, 0x00A7u32, 0x0394u32]
-                    let row2: [u32; 10] = [0x00A3u32, 0x00A2u32, 0x20ACu32, 0x00A5u32, '^', 0x00B0u32, '=', '{', '}', '\\']
-                    let row3: [u32; 7] = ['%', 0x00A9u32, 0x00AEu32, 0x2122u32, 0x2713u32, '[', ']']
-                    draw_char_row(mut v, "e1", row1, false, 0.0, key_h, gap_x, key_style)
-                    draw_char_row(mut v, "e2", row2, false, 0.0, key_h, gap_x, key_style)
-                    v.row("e3", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
-                        v.button_box("to_s1", "?123", .Fixed(mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
-                        for i in 0..row3.len() {
-                            draw_char_key(mut v, "e3:$i", row3[i], false, .Fill, .Fill, key_style)
-                        }
-                        v.button_box("bksp", "⌫", .Fixed(mod_w), .Fill, icon_mod_style, .Backspace)
-                    }
-                }
-            }
-
-            // Row 4: Layer toggle, comma/lt, Spacebar, period/gt, Action/Enter
-            v.row("r4", ui.Box { w: .Fill, h: .Fixed(key_h), gap: gap_x }) { mut v =>
-                if k.layer == .Alpha {
-                    v.button_box("layer", "?123", .Fixed(wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Symbols })
-                    draw_char_key(mut v, "comma", ',', false, .Fixed(unit_w), .Fill, mod_style)
-                } else {
-                    v.button_box("layer", "ABC", .Fixed(wide_mod_w), .Fill, mod_style, .SetLayer { layer: .Alpha })
-                    let left_punct: u32 = if k.layer == .Symbols2 { '<' } else { ',' }
-                    draw_char_key(mut v, "comma", left_punct, false, .Fixed(unit_w), .Fill, mod_style)
-                }
-                v.button_box("space", "Blood Keyboard", .Fill, .Fill, space_style, .Space)
-                let right_punct: u32 = if k.layer == .Symbols2 { '>' } else { '.' }
-                draw_char_key(mut v, "dot", right_punct, false, .Fixed(unit_w), .Fill, mod_style)
-                v.button_box("enter", k.action.label(), .Fixed(enter_w), .Fill, accent_style, .Enter)
             }
         }
     }
@@ -536,6 +607,7 @@ impl ui.App<KeyMsg> for Keyboard {
         k.outbox.push(.Haptic)
         match msg {
             .Char { ch } => {
+                k.suggestions.clear()
                 k.outbox.push(.CommitText { text: char_to_str(ch) })
                 if k.layer == .Alpha && k.shift == .Once {
                     k.shift = .Off
@@ -543,9 +615,17 @@ impl ui.App<KeyMsg> for Keyboard {
                 }
             }
             .Text { slot } => {
+                k.suggestions.clear()
                 let s = quick_snippet(slot)
                 if !s.is_empty() {
                     k.outbox.push(.CommitText { text: s })
+                }
+            }
+            .PickSuggestion { index } => {
+                let ix = index.to_u64()
+                if ix < k.suggestions.len() {
+                    k.active_suggestion = index
+                    k.outbox.push(.ReplaceSwipedWord { text: k.suggestions[ix].clone() })
                 }
             }
             .Shift => {
@@ -557,15 +637,20 @@ impl ui.App<KeyMsg> for Keyboard {
                 k.dirty = true
             }
             .Backspace => {
+                k.suggestions.clear()
                 k.outbox.push(.DeleteBackward { count: 1 })
             }
             .Space => {
+                k.suggestions.clear()
                 k.outbox.push(.CommitText { text: " " })
             }
             .Enter => {
+                k.suggestions.clear()
                 k.outbox.push(.Enter)
             }
             .SetLayer { layer } => {
+                k.suggestions.clear()
+                k.swipe.clear()
                 k.layer = layer
                 if layer != .Alpha {
                     k.shift = .Off
@@ -581,6 +666,34 @@ impl ui.App<KeyMsg> for Keyboard {
             }
         }
     }
+}
+
+priv fn synth_swipe_path(m: LayoutMetrics, word: str, jitter_x: f32, jitter_y: f32) -> Vec<TrailPoint> {
+    let centers = alpha_key_centers(m)
+    let bytes = std.bytes.of_str(word)
+    let pts: Vec<TrailPoint> = []
+    let t: u64 = 1_000_000
+    for i in 0..bytes.len() {
+        let c = centers[(bytes[i] - 'a').to_u64()]
+        let jx: f32 = if i % 2 == 0 { jitter_x } else { 0.0 - jitter_x }
+        let jy: f32 = if i % 2 == 0 { jitter_y } else { 0.0 - jitter_y }
+        let target = Pt2.new(c.x + jx, c.y + jy)
+        if !pts.is_empty() {
+            let prev = pts[pts.len() - 1]
+            for s in 1..4 {
+                let frac = s.to_f32() / 4.0
+                pts.push(TrailPoint {
+                    x: prev.x + (target.x - prev.x) * frac
+                    y: prev.y + (target.y - prev.y) * frac
+                    t_ns: t
+                })
+                t += 8_000_000
+            }
+        }
+        pts.push(TrailPoint { x: target.x, y: target.y, t_ns: t })
+        t += 16_000_000
+    }
+    pts
 }
 
 test "typing with shift auto-unshifts and caps lock stays active" {
@@ -653,4 +766,62 @@ test "actions, quick snippets, theme toggle, and insets" {
     assert acts[5] == .DeleteBackward { count: 1 }
     assert acts[7] == .Enter
     assert acts[9] == .SwitchIme
+}
+
+test "swipe decoder matches clean and noisy word paths with shift" {
+    let kb = Keyboard.new()
+    kb.set_viewport(411.0, 324.0)
+    let _ = kb.set_bottom_inset(48.0)
+    let m = kb.metrics()
+    let centers = alpha_key_centers(m)
+
+    let words = ["hello", "world", "keyboard", "blood", "quick", "android", "the"]
+    for i in 0..words.len() {
+        let w = words[i]
+        let path = synth_swipe_path(m, w, 4.0, 3.0)
+        let cands = decode_swipe(kb.dict, centers, m.unit_w, path.view_of(), .Off)
+        assert !cands.is_empty()
+        assert cands[0] == w
+    }
+
+    // Shift.Once capitalizes swiped word and auto-unshifts on finish_swipe
+    kb.shift = .Once
+    kb.swipe.points = synth_swipe_path(m, "hello", 3.0, 2.0)
+    kb.swipe.phase = .Swiping
+    assert kb.finish_swipe(100_000_000)
+    assert kb.shift == .Off
+    assert kb.swipe.phase == .Fading
+    assert !kb.suggestions.is_empty()
+    assert kb.suggestions[0] == "Hello"
+    let acts = kb.take_actions()
+    assert acts.len() == 2
+    assert acts[1] == .CommitSwipedWord { text: "Hello" }
+}
+
+test "swipe tap vs drag threshold and zlib dictionary loading" {
+    let kb = Keyboard.new()
+    kb.set_viewport(411.0, 324.0)
+    let _ = kb.set_bottom_inset(48.0)
+    let m = kb.metrics()
+    let centers = alpha_key_centers(m)
+
+    // Short wiggle stays PendingTap; longer drag transitions to Swiping
+    let h_off: u8 = 'h' - 'a'
+    let h_pt = centers[h_off.to_u64()]
+    kb.swipe.begin_down(h_pt.x, h_pt.y, 1_000_000)
+    assert !kb.swipe.push_move(h_pt.x + 5.0, h_pt.y + 4.0, 10_000_000)
+    assert kb.swipe.phase == .PendingTap
+    assert kb.swipe.push_move(h_pt.x + 30.0, h_pt.y, 20_000_000)
+    assert kb.swipe.phase == .Swiping
+
+    // Shift & Backspace regions excluded from alpha swipe capture
+    let r3_y = m.pad_top + m.toolbar_h + m.gap_y + (m.key_h + m.gap_y) * 2.0 + m.key_h * 0.5
+    assert !point_in_alpha_letters(m, m.pad_x + 10.0, r3_y)
+    assert point_in_alpha_letters(m, h_pt.x, h_pt.y)
+
+    // Zlib dictionary round-trip via EV_CODE_DICT
+    let raw = std.bytes.of_str("alpha\nbeta\ngamma\n")
+    let z = std.compress.deflate.deflate_zlib(raw.view_of())
+    let _ = kb.apply_external(EV_CODE_DICT, z.view_of())
+    assert kb.dict.word_count == 3
 }

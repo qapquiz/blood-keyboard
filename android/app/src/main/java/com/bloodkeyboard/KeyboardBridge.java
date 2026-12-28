@@ -11,6 +11,8 @@ import java.nio.charset.StandardCharsets;
 public final class KeyboardBridge {
     public interface Host {
         void onCommitText(String text);
+        void onCommitSwipedWord(String word);
+        void onReplaceSwipedWord(String word);
         void onDeleteBackward(int count);
         void onEnter();
         void onSwitchIme();
@@ -47,6 +49,26 @@ public final class KeyboardBridge {
         MAIN.post(() -> {
             Host host = activeHost;
             if (host != null) host.onCommitText(text);
+        });
+    }
+
+    // Called from JNI (keyboard_bridge.c)
+    public static void onCommitSwipedWord(byte[] utf8) {
+        if (utf8 == null || utf8.length == 0) return;
+        final String word = new String(utf8, StandardCharsets.UTF_8);
+        MAIN.post(() -> {
+            Host host = activeHost;
+            if (host != null) host.onCommitSwipedWord(word);
+        });
+    }
+
+    // Called from JNI (keyboard_bridge.c)
+    public static void onReplaceSwipedWord(byte[] utf8) {
+        if (utf8 == null || utf8.length == 0) return;
+        final String word = new String(utf8, StandardCharsets.UTF_8);
+        MAIN.post(() -> {
+            Host host = activeHost;
+            if (host != null) host.onReplaceSwipedWord(word);
         });
     }
 

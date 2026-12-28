@@ -5,6 +5,7 @@ import android.inputmethodservice.InputMethodService;
 import android.os.Build;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.Log;
 import android.util.TypedValue;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
@@ -17,22 +18,32 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import org.bloodlang.ui.BloodView;
 
 public final class BloodKeyboardService extends InputMethodService implements KeyboardBridge.Host {
+    private static final String TAG = "BloodKeyboard";
     private static final float BASE_KEYBOARD_HEIGHT_DP = 276f;
     private static final float IME_NAV_BAR_MIN_DP = 48f;
     private static final int EV_CODE_EDITOR_INFO = 1;
     private static final int EV_CODE_THEME = 2;
     private static final int EV_CODE_INSETS = 3;
+    private static final int EV_CODE_DICT = 4;
+
+    private static volatile byte[] cachedDictBytes;
 
     private FrameLayout container;
     private BloodView bloodView;
     private int baseHeightPx;
     private int systemNavBarHeightPx;
     private int currentNavBottomPx;
+    private boolean dictSentForView;
+    private int lastSwipedTotalChars;
+    private boolean lastSwipedHadLeadingSpace;
 
     @Override
     public void onCreate() {
@@ -51,6 +62,8 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         baseHeightPx = dpToPx(BASE_KEYBOARD_HEIGHT_DP);
         systemNavBarHeightPx = resolveSystemNavBarHeightPx();
         currentNavBottomPx = systemNavBarHeightPx;
+        dictSentForView = false;
+        resetSwipeUndo();
 
         // InputMethodService.setInputView() replaces the root view's LayoutParams with
         // (MATCH_PARENT, WRAP_CONTENT). Enforce exact keyboard height here and on bloodView
@@ -77,10 +90,13 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
                 applySystemBarAppearance(isNightMode(getResources().getConfiguration()));
                 sendBottomInset(currentNavBottomPx);
                 sendEditorInfo(getCurrentInputEditorInfo());
+                sendDictionaryIfNeeded();
             }
 
             @Override
-            public void onViewDetachedFromWindow(View v) {}
+            public void onViewDetachedFromWindow(View v) {
+                dictSentForView = false;
+            }
         });
 
         container.setOnApplyWindowInsetsListener((v, insets) -> {
@@ -114,9 +130,11 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     public void onStartInputView(EditorInfo info, boolean restarting) {
         super.onStartInputView(info, restarting);
         KeyboardBridge.setHost(this);
+        resetSwipeUndo();
         applySystemBarAppearance(isNightMode(getResources().getConfiguration()));
         sendBottomInset(currentNavBottomPx);
         sendEditorInfo(info);
+        sendDictionaryIfNeeded();
     }
 
     @Override
@@ -135,6 +153,40 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         bloodView = null;
         container = null;
         super.onDestroy();
+    }
+
+    private void resetSwipeUndo() {
+        lastSwipedTotalChars = 0;
+        lastSwipedHadLeadingSpace = false;
+    }
+
+    private byte[] loadDictBytes() {
+        byte[] cached = cachedDictBytes;
+        if (cached != null) return cached;
+        try (InputStream in = getAssets().open("en_words.zlib");
+             ByteArrayOutputStream out = new ByteArrayOutputStream(200_000)) {
+            byte[] buf = new byte[16_384];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) out.write(buf, 0, n);
+            }
+            byte[] result = out.toByteArray();
+            cachedDictBytes = result;
+            return result;
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to load en_words.zlib asset", e);
+            return null;
+        }
+    }
+
+    private void sendDictionaryIfNeeded() {
+        if (dictSentForView || bloodView == null) return;
+        byte[] dict = loadDictBytes();
+        if (dict != null && dict.length > 0) {
+            if (bloodView.postEvent(EV_CODE_DICT, dict)) {
+                dictSentForView = true;
+            }
+        }
     }
 
     private int dpToPx(float dp) {
@@ -220,11 +272,46 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         return (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
 
+    private static boolean needsAutoSpaceAfter(char c) {
+        if (Character.isLetterOrDigit(c)) return true;
+        return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':'
+                || c == ')' || c == ']' || c == '}';
+    }
+
     @Override
     public void onCommitText(String text) {
+        resetSwipeUndo();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         ic.commitText(text, 1);
+    }
+
+    @Override
+    public void onCommitSwipedWord(String word) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || word == null || word.isEmpty()) return;
+        CharSequence before = ic.getTextBeforeCursor(1, 0);
+        boolean needSpace = before != null && before.length() > 0 && needsAutoSpaceAfter(before.charAt(0));
+        String out = needSpace ? (" " + word) : word;
+        ic.commitText(out, 1);
+        lastSwipedTotalChars = out.length();
+        lastSwipedHadLeadingSpace = needSpace;
+    }
+
+    @Override
+    public void onReplaceSwipedWord(String word) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || word == null || word.isEmpty()) return;
+        if (lastSwipedTotalChars <= 0) {
+            onCommitSwipedWord(word);
+            return;
+        }
+        String out = lastSwipedHadLeadingSpace ? (" " + word) : word;
+        ic.beginBatchEdit();
+        ic.deleteSurroundingText(lastSwipedTotalChars, 0);
+        ic.commitText(out, 1);
+        ic.endBatchEdit();
+        lastSwipedTotalChars = out.length();
     }
 
     @Override
@@ -233,14 +320,21 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         if (ic == null) return;
         CharSequence selected = ic.getSelectedText(0);
         if (!TextUtils.isEmpty(selected)) {
+            resetSwipeUndo();
             ic.commitText("", 1);
+        } else if (lastSwipedTotalChars > 0 && count == 1) {
+            int toDelete = lastSwipedTotalChars;
+            resetSwipeUndo();
+            ic.deleteSurroundingText(toDelete, 0);
         } else {
+            resetSwipeUndo();
             ic.deleteSurroundingText(count, 0);
         }
     }
 
     @Override
     public void onEnter() {
+        resetSwipeUndo();
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         EditorInfo info = getCurrentInputEditorInfo();
