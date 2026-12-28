@@ -35,6 +35,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
     private static final int EV_CODE_DICT = 4;
     private static final int EV_CODE_CONTEXT = 5;
     private static final int EV_CODE_BIGRAMS = 6;
+    private static final int EV_CODE_AUTO_CAP = 7;
 
     private static volatile byte[] cachedDictBytes;
     private static volatile byte[] cachedBigramBytes;
@@ -163,6 +164,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         if (delta > 1 || newSelStart != newSelEnd) {
             resetSwipeUndo();
             sendPreviousWordContext();
+            syncAutoCap();
         }
     }
 
@@ -343,6 +345,36 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         bloodView.postEvent(EV_CODE_EDITOR_INFO, new byte[] { actionCode, autoCap, dark });
     }
 
+    private void syncAutoCap() {
+        if (bloodView == null) return;
+        EditorInfo info = getCurrentInputEditorInfo();
+        InputConnection ic = getCurrentInputConnection();
+        if (info == null || ic == null) return;
+        if ((info.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return;
+        int capFlags = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+                | InputType.TYPE_TEXT_FLAG_CAP_WORDS
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES;
+        if ((info.inputType & capFlags) == 0) return;
+        byte wantCap = ic.getCursorCapsMode(info.inputType) != 0 ? (byte) 1 : (byte) 0;
+        bloodView.postEvent(EV_CODE_AUTO_CAP, new byte[] { wantCap });
+    }
+
+    private boolean wantsSentenceCap() {
+        EditorInfo info = getCurrentInputEditorInfo();
+        if (info == null) return false;
+        if ((info.inputType & InputType.TYPE_MASK_CLASS) != InputType.TYPE_CLASS_TEXT) return false;
+        return (info.inputType & InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0;
+    }
+
+    private static String capitalizeFirst(String word) {
+        if (word == null || word.isEmpty()) return word;
+        char c = word.charAt(0);
+        if (c >= 'a' && c <= 'z') {
+            return (char) (c - 32) + word.substring(1);
+        }
+        return word;
+    }
+
     private static boolean isNightMode(Configuration config) {
         return (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
@@ -359,8 +391,14 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         ic.commitText(text, 1);
-        if (" ".equals(text)) {
+        if (" ".equals(text) || "\n".equals(text)) {
             sendPreviousWordContext();
+            syncAutoCap();
+        } else {
+            EditorInfo info = getCurrentInputEditorInfo();
+            if (info != null && (info.inputType & InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0) {
+                syncAutoCap();
+            }
         }
     }
 
@@ -369,8 +407,13 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         InputConnection ic = getCurrentInputConnection();
         if (ic == null || word == null || word.isEmpty()) return;
         CharSequence before = ic.getTextBeforeCursor(1, 0);
-        boolean needSpace = before != null && before.length() > 0 && needsAutoSpaceAfter(before.charAt(0));
-        String out = needSpace ? (" " + word) : word;
+        char prevChar = (before != null && before.length() > 0) ? before.charAt(0) : 0;
+        boolean needSpace = prevChar != 0 && needsAutoSpaceAfter(prevChar);
+        String finalWord = word;
+        if (needSpace && (prevChar == '.' || prevChar == '!' || prevChar == '?') && wantsSentenceCap()) {
+            finalWord = capitalizeFirst(word);
+        }
+        String out = needSpace ? (" " + finalWord) : finalWord;
         ic.commitText(out, 1);
         lastSwipedTotalChars = out.length();
         lastSwipedHadLeadingSpace = needSpace;
@@ -410,6 +453,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
             resetSwipeUndo();
             ic.deleteSurroundingText(count, 0);
         }
+        syncAutoCap();
     }
 
     @Override
@@ -420,10 +464,14 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         CharSequence selected = ic.getSelectedText(0);
         if (!TextUtils.isEmpty(selected)) {
             ic.commitText("", 1);
+            syncAutoCap();
             return;
         }
         CharSequence before = ic.getTextBeforeCursor(64, 0);
-        if (before == null || before.length() == 0) return;
+        if (before == null || before.length() == 0) {
+            syncAutoCap();
+            return;
+        }
         int len = before.length();
         int i = len;
         // Consume trailing spaces/tabs first.
@@ -432,6 +480,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         }
         if (i == 0) {
             ic.deleteSurroundingText(len, 0);
+            syncAutoCap();
             return;
         }
         // Stop at newline if that's the only thing left; otherwise consume the preceding word/token.
@@ -446,6 +495,7 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
         }
         int toDelete = Math.max(1, len - i);
         ic.deleteSurroundingText(toDelete, 0);
+        syncAutoCap();
     }
 
     @Override
@@ -464,6 +514,9 @@ public final class BloodKeyboardService extends InputMethodService implements Ke
             }
         }
         sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+        if (bloodView != null) {
+            bloodView.postDelayed(this::syncAutoCap, 30);
+        }
     }
 
     @Override

@@ -21,6 +21,9 @@ pub const EV_CODE_CONTEXT: i32 = 5
 /// External event code carrying zlib-compressed English bigram table (`en_bigrams.zlib`).
 pub const EV_CODE_BIGRAMS: i32 = 6
 
+/// External event code updating live auto-capitalization (`[want_cap: u8]`, 0 = off, 1 = once).
+pub const EV_CODE_AUTO_CAP: i32 = 7
+
 @derive(Copy, Eq, Show)
 pub enum Layer {
     Alpha
@@ -327,6 +330,14 @@ pub fn Keyboard.apply_external(mut k: Keyboard, code: i32, data: [u8]) -> bool {
             k.prev_word = ""
         } else if (try std.text.from_utf8_slice(data)).ok() is .Some(w) {
             k.prev_word = normalize_context_word(w)
+        }
+        return false
+    }
+    if code == EV_CODE_AUTO_CAP && data.len() >= 1 {
+        let want: ShiftState = if data[0] != 0 { .Once } else { .Off }
+        if k.layer == .Alpha && k.shift != .Locked && k.shift != want {
+            k.shift = want
+            return true
         }
         return false
     }
@@ -896,6 +907,17 @@ test "backspace hold deletes immediately, repeats chars, then accelerates to wor
 
     kb.end_backspace_hold()
     assert !kb.bksp.active
+
+    // Live auto-cap toggles Shift.Once without overriding Caps Lock
+    let cap_on: [u8; 1] = [1]
+    let cap_off: [u8; 1] = [0]
+    assert kb.apply_external(EV_CODE_AUTO_CAP, cap_on)
+    assert kb.shift == .Once
+    assert kb.apply_external(EV_CODE_AUTO_CAP, cap_off)
+    assert kb.shift == .Off
+    kb.shift = .Locked
+    assert !kb.apply_external(EV_CODE_AUTO_CAP, cap_off)
+    assert kb.shift == .Locked
 }
 
 test "swipe decoder matches clean and noisy word paths with shift" {
